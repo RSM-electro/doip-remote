@@ -8,11 +8,11 @@ and record important architecture decisions as they are made.
 
 ## Current Status (обновляй этот блок каждый день)
 
-- **Date:** 2026-11-27
-- **Phase:** Plaintext L4 proxy is complete and ready for real ZDS testing. The
-  Car dials the vehicle, the Diag exposes `127.0.0.1:13400`, and both pipe raw
-  DoIP bytes through the relay with no idle timeout. TLS/encryption is still the
-  next backend milestone.
+- **Date:** 2026-11-29
+- **Phase:** Plaintext L4 proxy is complete and ready for real ZDS testing. Vehicle
+  discovery traffic has been captured and characterized; the next step is
+  forwarding the car's UDP DoIP announcement to the Diag side. TLS/encryption is
+  still the next backend milestone.
 - **Done:** Stage 6/6 — `--mock` mode and final verification. The client is now a
   ratatui dashboard with a menu, dot-aligned status panel, scrolling log console,
   background driver installation, UAC gate and a cleanup modal. `inquire` is gone.
@@ -202,11 +202,23 @@ and record important architecture decisions as they are made.
   period), 63 bytes each way, and both apps stayed alive after ZDS closed. The
   relay logged `paired session` and
   `tunnel closed … car_to_diag=63 diag_to_car=63 elapsed_ms=12210`.
+  **Vehicle Ethernet discovery (2026-11-29):** captured 15 s on the Intel
+  I219-LM `Ethernet` adapter (`169.254.52.60/16`) with `pktmon`. The vehicle at
+  `169.254.114.164` sent 16 identical DoIP vehicle announcements, one per second,
+  as UDP broadcasts to `255.255.255.255:13400` (source and destination port
+  `13400`). DoIP v2 (`0x02/0xFD`), payload type `0x0004`, payload length 32:
+  VIN `L6T795ND0TN246438`, logical address `0x1001`, EID
+  `5A:45:45:00:00:02` (same as the source MAC), GID `00:00:00:00:00:01`,
+  further action `0x00` (no response required). No ARP, no TCP SYN and no other
+  Ethernet traffic from the car in the capture. The existing relay is TCP-only,
+  so these UDP announcements are not tunneled; the Car side must replay or
+  synthesize them toward the Diag side for discovery.
 - **Next Step:** Real ZDS testing is unblocked on the plaintext relay. Optional
   hardening before TLS: accept a new ZDS connection after the first one closes
   without restarting the session (currently one tunnel serves one local DoIP
-  connection), auto-detect the vehicle IP/loopback adapter, and surface session
-  identifiers in the UI. Then TLS at the relay, followed by X25519 +
+  connection), auto-detect the vehicle IP/loopback adapter from the captured UDP
+  announcements, and replay/synthesize that announcement toward the Diag side so
+  remote discovery works. Then TLS at the relay, followed by X25519 +
   ChaCha20-Poly1305 as decided. The remaining Windows 11 checklist items are
   non-blocking.
 - **Repo state:** branch `main`; recent commits include Stage 1-3 UX hardening,
@@ -216,7 +228,8 @@ and record important architecture decisions as they are made.
   (console isolation, quit fence, hidden-window restoration), the plaintext
   relay protocol, server and deployment checkpoints, client relay integration,
   and the native VPS binary redeploy, and the finalized client relay + Windows
-  `windows-gnu` build, and the plaintext L4 proxy for ZDS testing.
+  `windows-gnu` build, the plaintext L4 proxy for ZDS testing, and the vehicle
+  Ethernet discovery capture.
 
 ## Architecture
 
@@ -345,6 +358,45 @@ Implemented in `crates/doip-protocol`; shared by `doip-client` and
   `DOIP_VEHICLE`), `DOIP_DIAG_LISTEN`, `DOIP_HOLD` environment variables.
   `--vehicle-ip` defaults to `169.254.19.22:13400`; `--diag-listen` defaults to
   `127.0.0.1:13400` and accepts a bare IP.
+
+## Vehicle Ethernet discovery (2026-11-29)
+
+Captured on the Car laptop with the Ethernet cable connected to a Zeekr vehicle
+and no ZDS running.
+
+- **Adapter:** `Ethernet` (Intel I219-LM), ifIndex 10, 100 Mbps, MAC
+  `98:FA:9B:4F:4A:40`, IPv4 `169.254.52.60/16` (link-local, no DHCP).
+- **Capture command:** `pktmon start --etw --comp nics --capture --pkt-size 1500
+  -f C:\temp\car_capture.etl`, 15 s, then `pktmon stop` and
+  `pktmon etl2pcap C:\temp\car_capture.etl -o C:\temp\car_capture.pcapng`.
+- **Vehicle address:** `169.254.114.164` (link-local), source MAC
+  `5A:45:45:00:00:02`.
+- **Traffic:** 16 identical UDP broadcasts, exactly one per second, from
+  `169.254.114.164:13400` to `255.255.255.255:13400`. The Ethernet destination is
+  `FF:FF:FF:FF:FF:FF`. No ARP, no TCP SYN, and no other Ethernet frames from the
+  car were observed.
+- **DoIP header:** version `0x02`, inverse `0xFD`, payload type `0x0004`
+  (vehicle announcement / identification response), payload length `0x20` (32).
+- **Decoded payload (32 bytes):**
+  - VIN: `L6T795ND0TN246438`
+  - Logical address: `0x1001`
+  - EID: `5A:45:45:00:00:02` (matches the source MAC)
+  - GID: `00:00:00:00:00:01`
+  - Further action: `0x00` (no further action required)
+- **Hex:** `02 fd 00 04 00 00 00 20` +
+  `4c 36 54 37 39 35 4e 44 30 54 4e 32 34 36 34 33 38` +
+  `10 01` + `5a 45 45 00 00 02` + `00 00 00 00 00 01` + `00`.
+- **Implication:** the announcement is unsolicited and the vehicle does not
+  expect a response to it. A diagnostic client can still open TCP 13400 to the
+  vehicle for routing activation, but that is a separate flow. The relay is
+  currently a TCP-only L4 pipe, so it cannot carry this UDP broadcast; to make
+  remote discovery work, the Car side must replay the announcement (or synthesize
+  an equivalent one with the same VIN/EID/GID/logical address) toward the Diag
+  side.
+- **Reproduction:** capture with elevated `pktmon`; inspect with
+  `pktmon etl2txt <etl> --out <txt> --brief`, or convert to pcapng with
+  `pktmon etl2pcap`. `tshark` is not installed on this host, so the capture was
+  parsed with a small standalone Rust pcapng parser compiled in `C:\temp`.
 
 ## Current TUI behavior
 
