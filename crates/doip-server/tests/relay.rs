@@ -4,8 +4,8 @@ use std::{net::SocketAddr, time::Duration};
 
 use doip_core::Role;
 use doip_protocol::{
-    read_message, write_message, ClientMessage, ErrorCode, Hello, ServerMessage, MAX_CONTROL_FRAME,
-    PROTOCOL_VERSION,
+    read_message, write_message, ClientMessage, ErrorCode, Hello, ServerMessage, CAP_TUNNEL_FRAMES,
+    MAX_CONTROL_FRAME, PROTOCOL_VERSION,
 };
 use doip_server::{Config, Server};
 use tokio::{
@@ -36,6 +36,16 @@ async fn start_with_limit(
 }
 
 async fn send_hello(address: SocketAddr, session: &str, token: &str, role: Role) -> TcpStream {
+    send_hello_with_caps(address, session, token, role, &[]).await
+}
+
+async fn send_hello_with_caps(
+    address: SocketAddr,
+    session: &str,
+    token: &str,
+    role: Role,
+    caps: &[&str],
+) -> TcpStream {
     let mut stream = TcpStream::connect(address).await.expect("connect");
 
     let message = ClientMessage::Hello(Hello {
@@ -44,6 +54,7 @@ async fn send_hello(address: SocketAddr, session: &str, token: &str, role: Role)
         token: token.to_owned(),
         role,
         client: Some("test-client/0.1.0".to_owned()),
+        caps: caps.iter().map(|cap| (*cap).to_owned()).collect(),
     });
 
     write_message(&mut stream, &message)
@@ -316,6 +327,83 @@ async fn max_pending_sessions_is_enforced() {
     match next_message(&mut second).await {
         ServerMessage::Error { code, .. } => assert_eq!(code, ErrorCode::TooManySessions),
         other => panic!("expected too-many-sessions error, got {other:?}"),
+    }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn paired_reports_the_other_peers_capabilities() {
+    let server = start(Duration::from_secs(30), Duration::from_secs(1)).await;
+    let address = server.local_addr();
+
+    let mut car = send_hello_with_caps(
+        address,
+        "session-caps",
+        "token",
+        Role::Car,
+        &[CAP_TUNNEL_FRAMES],
+    )
+    .await;
+    assert!(matches!(
+        next_message(&mut car).await,
+        ServerMessage::Waiting { .. }
+    ));
+
+    let mut diag = send_hello_with_caps(
+        address,
+        "session-caps",
+        "token",
+        Role::Diag,
+        &[CAP_TUNNEL_FRAMES],
+    )
+    .await;
+
+    match next_message(&mut diag).await {
+        ServerMessage::Paired { peer_caps, .. } => {
+            assert_eq!(peer_caps, vec![CAP_TUNNEL_FRAMES.to_owned()]);
+        }
+        other => panic!("expected paired, got {other:?}"),
+    }
+    match next_message(&mut car).await {
+        ServerMessage::Paired { peer_caps, .. } => {
+            assert_eq!(peer_caps, vec![CAP_TUNNEL_FRAMES.to_owned()]);
+        }
+        other => panic!("expected paired, got {other:?}"),
+    }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_legacy_peer_reports_no_capabilities() {
+    let server = start(Duration::from_secs(30), Duration::from_secs(1)).await;
+    let address = server.local_addr();
+
+    let mut car = send_hello_with_caps(
+        address,
+        "session-legacy",
+        "token",
+        Role::Car,
+        &[CAP_TUNNEL_FRAMES],
+    )
+    .await;
+    assert!(matches!(
+        next_message(&mut car).await,
+        ServerMessage::Waiting { .. }
+    ));
+
+    let mut diag = send_hello(address, "session-legacy", "token", Role::Diag).await;
+
+    match next_message(&mut car).await {
+        ServerMessage::Paired { peer_caps, .. } => assert!(peer_caps.is_empty()),
+        other => panic!("expected paired, got {other:?}"),
+    }
+    match next_message(&mut diag).await {
+        ServerMessage::Paired { peer_caps, .. } => {
+            assert_eq!(peer_caps, vec![CAP_TUNNEL_FRAMES.to_owned()]);
+        }
+        other => panic!("expected paired, got {other:?}"),
     }
 
     server.shutdown().await;

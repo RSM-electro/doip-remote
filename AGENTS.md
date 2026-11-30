@@ -8,11 +8,11 @@ and record important architecture decisions as they are made.
 
 ## Current Status (обновляй этот блок каждый день)
 
-- **Date:** 2026-11-29
-- **Phase:** Plaintext L4 proxy is complete and ready for real ZDS testing. Vehicle
-  discovery traffic has been captured and characterized; the next step is
-  forwarding the car's UDP DoIP announcement to the Diag side. TLS/encryption is
-  still the next backend milestone.
+- **Date:** 2026-11-30
+- **Phase:** UDP vehicle-announcement forwarding is implemented behind an
+  optional tunnel-framing capability, so ZDS can discover the remote Zeekr while
+  the existing TCP bridge keeps working. TLS/encryption is still the next backend
+  milestone.
 - **Done:** Stage 6/6 — `--mock` mode and final verification. The client is now a
   ratatui dashboard with a menu, dot-aligned status panel, scrolling log console,
   background driver installation, UAC gate and a cleanup modal. `inquire` is gone.
@@ -210,17 +210,29 @@ and record important architecture decisions as they are made.
   VIN `L6T795ND0TN246438`, logical address `0x1001`, EID
   `5A:45:45:00:00:02` (same as the source MAC), GID `00:00:00:00:00:01`,
   further action `0x00` (no response required). No ARP, no TCP SYN and no other
-  Ethernet traffic from the car in the capture. The existing relay is TCP-only,
-  so these UDP announcements are not tunneled; the Car side must replay or
-  synthesize them toward the Diag side for discovery.
-- **Next Step:** Real ZDS testing is unblocked on the plaintext relay. Optional
-  hardening before TLS: accept a new ZDS connection after the first one closes
-  without restarting the session (currently one tunnel serves one local DoIP
-  connection), auto-detect the vehicle IP/loopback adapter from the captured UDP
-  announcements, and replay/synthesize that announcement toward the Diag side so
-  remote discovery works. Then TLS at the relay, followed by X25519 +
-  ChaCha20-Poly1305 as decided. The remaining Windows 11 checklist items are
-  non-blocking.
+  Ethernet traffic from the car in the capture.
+  **UDP discovery forwarding (2026-11-30):** implemented the interim L4 hack.
+  Both clients advertise `tunnel_frames_v1` in `Hello.caps`; the relay echoes the
+  other peer's capabilities in `Paired.peer_caps`, and only when **both** peers
+  advertise it does the post-pair stream switch to `TunnelMessage` frames
+  (`Data` / `UdpBroadcast`). The Car binds `0.0.0.0:13400`, captures the vehicle's
+  broadcasts, and forwards the payload over the tunnel; the Diag replays it to
+  `255.255.255.255:13400` with `SO_BROADCAST` from an ephemeral source port. The
+  replay starts as soon as the relay pairs, before ZDS connects. Old clients or
+  an old relay fall back to the original raw byte stream, so the TCP proxy stays
+  compatible. 103 workspace tests pass; UDP is disabled in test builds to avoid
+  binding port `13400` or looping broadcasts when both roles share a host.
+- **Next Step:** Deploy the updated `doip-server` to the VPS, then test real ZDS
+  discovery. The new capability exchange needs the new server: an old relay omits
+  `Paired.peer_caps`, so the clients log the raw-tunnel fallback and keep UDP
+  forwarding off. Optional hardening before TLS: accept a new ZDS connection
+  after the first one closes without restarting the session (currently one tunnel
+  serves one local DoIP connection) and auto-detect the vehicle IP from the
+  captured announcements. If ZDS still does not list the car, check the replayed
+  announcement's source IP (it is the Diag host, while the local proxy listens on
+  `127.0.0.1:13400`) and consider a loopback replay or `--diag-listen 0.0.0.0`.
+  Then TLS at the relay, followed by X25519 + ChaCha20-Poly1305 as decided. The
+  remaining Windows 11 checklist items are non-blocking.
 - **Repo state:** branch `main`; recent commits include Stage 1-3 UX hardening,
   `feat(ui): add confirmation modal for active session exit`,
   `fix(lifecycle): definitively resolve cleanup crash and implement strict menu blocking`,
@@ -228,8 +240,8 @@ and record important architecture decisions as they are made.
   (console isolation, quit fence, hidden-window restoration), the plaintext
   relay protocol, server and deployment checkpoints, client relay integration,
   and the native VPS binary redeploy, and the finalized client relay + Windows
-  `windows-gnu` build, the plaintext L4 proxy for ZDS testing, and the vehicle
-  Ethernet discovery capture.
+  `windows-gnu` build, the plaintext L4 proxy for ZDS testing, the vehicle
+  Ethernet discovery capture, and UDP broadcast forwarding for ZDS discovery.
 
 ## Architecture
 
@@ -326,17 +338,22 @@ Implemented in `crates/doip-protocol`; shared by `doip-client` and
 - Handshake only: `u32` big-endian length + compact JSON. Maximum frame 16 KiB.
   The body is read only after the length check, so oversized frames are rejected
   without allocation.
-- Client: `{"type":"hello","v":1,"session":"…","token":"…","role":"car|diag","client":"…"}`.
+- Client: `{"type":"hello","v":1,"session":"…","token":"…","role":"car|diag","client":"…","caps":["tunnel_frames_v1"]}`.
   `session` is required (≤128 bytes), `token` required (≤256 bytes), `client`
-  optional (≤64 bytes). Version must be `1`.
+  optional (≤64 bytes), `caps` optional (≤8 names of ≤32 bytes). Version must be
+  `1`; missing fields keep old clients compatible.
 - Server: `waiting`, `paired`, or `error` with a snake_case `code`
   (`bad_frame`, `unsupported_version`, `invalid_hello`, `token_mismatch`,
   `role_taken`, `too_many_sessions`, `pending_timeout`, `handshake_timeout`,
-  `server_shutdown`).
-- After `paired`, framing stops and both sockets carry raw bytes; the relay is a
-  transparent L4 pipe.
-- Tests: 9 unit tests in `doip-protocol` cover round-trips, JSON shape, role
-  serialization, validation, empty/oversized/invalid frames.
+  `server_shutdown`). `paired` includes `peer_caps`, the capabilities advertised
+  by the other peer.
+- After `paired`, the connection carries raw bytes unless **both** peers
+  advertised `tunnel_frames_v1`; in that case both use `TunnelMessage` frames:
+  `u8 kind` (`0x01` data, `0x02` UDP broadcast) + `u32` big-endian payload length
+  + payload (1..=1 MiB). The relay remains transparent either way.
+- Tests: 19 unit tests in `doip-protocol` cover handshake round-trips, JSON
+  shape, role serialization, validation, legacy compatibility, tunnel framing,
+  clean EOF, unknown/oversized/empty frames.
 - Server rules (`crates/doip-server`): one Car + one Diag per session, matching
   token, duplicate role/token rejected, 10 s handshake timeout, 300 s pending
   TTL, 1024 pending sessions by default, 1 s control-write timeout.
@@ -346,8 +363,9 @@ Implemented in `crates/doip-protocol`; shared by `doip-client` and
   `--pending-timeout`, `--max-pending`; `RUST_LOG` controls log level.
 - Deployed relay: `176.53.237.193:13500` (plaintext), systemd unit
   `doip-server.service`, binary `/usr/local/bin/doip-server`, user `doip`.
-- 12 integration tests in `doip-server/tests/relay.rs` use real loopback TCP and
-  cover forwarding, 1 MiB payloads, isolation, errors and shutdown.
+- 14 integration tests in `doip-server/tests/relay.rs` use real loopback TCP and
+  cover forwarding, 1 MiB payloads, isolation, errors, shutdown and capability
+  relay/legacy fallback.
 - Client rules (`crates/doip-client/src/net.rs`): connect timeout 10 s, pairing
   wait 330 s (server expires at 300 s), vehicle dial timeout 10 s, local listener
   binds before pairing. The Car dials the vehicle after `Paired`; the Diag serves
@@ -397,6 +415,49 @@ and no ZDS running.
   `pktmon etl2txt <etl> --out <txt> --brief`, or convert to pcapng with
   `pktmon etl2pcap`. `tshark` is not installed on this host, so the capture was
   parsed with a small standalone Rust pcapng parser compiled in `C:\temp`.
+
+## UDP discovery forwarding (2026-11-30)
+
+Interim L4 workaround so ZDS can see the vehicle without an L2/Npcap bridge.
+
+- **Capability negotiation:** both clients send `caps: ["tunnel_frames_v1"]` in
+  `Hello`. The relay replies with `Paired { session, peer_caps }` carrying the
+  other peer's list. Framing is used only when both sides advertise it; otherwise
+  the original raw byte stream is kept, so old clients and the deployed old
+  relay still work (just without UDP forwarding).
+- **Frames:** `u8 kind` + `u32` BE payload length + payload. `0x01` = DoIP TCP
+  bytes, `0x02` = captured UDP announcement. Payloads are 1..=1 MiB.
+- **Car:** after pairing, binds `0.0.0.0:13400` (UDP) and forwards every datagram
+  whose source port is `13400` as `UdpBroadcast`. Filtering on the source port
+  also ignores our own replayed broadcast (ephemeral source port) and prevents a
+  feedback loop when both roles run on one host. A bind failure is logged as a
+  warning and does not kill the TCP tunnel.
+- **Diag:** creates a UDP socket with `SO_BROADCAST` and replays every received
+  announcement to `255.255.255.255:13400`. The replay socket uses an ephemeral
+  source port because ZDS normally owns UDP `13400`; destination port and payload
+  are what matter for discovery. The relay reader starts **before**
+  `listener.accept()`, so announcements are replayed even while ZDS has not
+  connected yet.
+- **Logs:** the UI shows
+  `Captured vehicle UDP DoIP announcement.` and
+  `Replayed vehicle UDP DoIP announcement to 255.255.255.255:13400.` with byte
+  counts and source address.
+- **Tests:** test builds compile with `UDP_DISCOVERY_ENABLED = false` to avoid
+  binding port `13400` or creating a broadcast loop. A framed end-to-end test
+  still runs Car/Diag through a real local `doip-server` with an echo vehicle;
+  UDP helper tests cover payload replay over loopback.
+- **Deployment:** the VPS relay must be rebuilt after this change. With the old
+  server the clients log `Peer uses the raw tunnel; UDP discovery forwarding is
+  disabled for this session.` and behave exactly like before.
+- **Source-IP caveat:** the replayed datagram's source IP is the Diag host's
+  address, not the vehicle's. If ZDS uses the announcement source as the TCP
+  target, either point ZDS at `127.0.0.1:13400` (the default listener) or run
+  `--diag-listen 0.0.0.0` so the host address is reachable. A loopback copy of
+  the announcement is the next fallback if discovery still fails.
+- **Firewall caveat:** the Car receives inbound UDP on `13400`, so Windows
+  Firewall must allow `doip-client.exe` (or UDP `13400`) on the Ethernet profile.
+  If the log shows the listener but no `Captured …` lines, check the firewall and
+  confirm the cable/adapter still sees the vehicle broadcast with `pktmon`.
 
 ## Current TUI behavior
 
@@ -685,6 +746,12 @@ cargo clippy -p doip-client --all-targets --target x86_64-pc-windows-msvc -- -D 
   continued accepting input until an explicit quit. Cleanup never sets
   `should_quit`, cancels the token, or shuts down the tokio runtime.
 - The embedded icon on real Windows 11 is **not yet visually confirmed**.
+- UDP forwarding (2026-11-30, Windows host): `cargo test --workspace` — 103 tests
+  pass (47 client, 17 core, 19 protocol, 1 + 4 server unit, 14 relay, 1 doctest);
+  `cargo clippy --workspace --all-targets -- -D warnings` and
+  `cargo fmt --all --check` are clean; `cargo build --workspace --release` is OK.
+  Runtime verification against the Zeekr is still pending, and the public relay
+  must be rebuilt/deployed so the clients negotiate `tunnel_frames_v1`.
 
 ## Environment notes
 

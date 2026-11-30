@@ -3,15 +3,19 @@
 //! Two roles share one relay session:
 //!
 //! * **Car** — connects to the relay, waits for the Diag peer, then dials the
-//!   vehicle (`vehicle_ip:doip_port`) and bridges the two sockets.
+//!   vehicle (`vehicle_ip:doip_port`) and bridges the two sockets. It also
+//!   captures UDP DoIP vehicle announcements on port 13400.
 //! * **Diag** — opens a local DoIP listener (`127.0.0.1:13400` by default),
 //!   waits for the Car peer, then bridges the first local diagnostic
-//!   connection to the relay.
+//!   connection to the relay and replays captured announcements as UDP
+//!   broadcasts.
 //!
-//! The relay is a transparent L4 pipe after the handshake, so no DoIP frame is
-//! parsed here. Every task observes a [`CancellationToken`]; [`NetworkService`]
-//! owns the token and a [`JoinSet`] of all spawned tasks, and
-//! [`NetworkService::shutdown`] waits for them to close their sockets.
+//! Both clients advertise [`CAP_TUNNEL_FRAMES`]. When the peer supports it, the
+//! post-pair stream carries [`TunnelMessage`] frames so UDP broadcasts can travel
+//! next to raw DoIP bytes. Older peers keep the original raw byte-stream bridge.
+//! Every task observes a [`CancellationToken`]; [`NetworkService`] owns the token
+//! and a [`JoinSet`] of all spawned tasks, and [`NetworkService::shutdown`] waits
+//! for them to close their sockets.
 
 use std::{
     io,
@@ -21,19 +25,23 @@ use std::{
 
 use doip_core::{Role, SessionCode};
 use doip_protocol::{
-    read_message, write_message, ClientMessage, Hello, ServerMessage, PROTOCOL_VERSION,
+    has_cap, read_message, read_tunnel_message, write_message, write_tunnel_message, ClientMessage,
+    Hello, ServerMessage, TunnelMessage, CAP_TUNNEL_FRAMES, PROTOCOL_VERSION,
 };
 use tokio::{
     io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::mpsc::UnboundedSender,
-    task::JoinSet,
+    net::{
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+        TcpListener, TcpStream, UdpSocket,
+    },
+    sync::mpsc::{self, UnboundedSender},
+    task::{JoinError, JoinSet},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::app::ConnectionStatus;
+use crate::{app::ConnectionStatus, udp};
 
 /// Shutdown budget before remaining network tasks are aborted.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
@@ -56,6 +64,16 @@ const VEHICLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Name sent to the relay for its logs.
 const CLIENT_NAME: &str = concat!("doip-client/", env!("CARGO_PKG_VERSION"));
+
+/// Payload size of one `TunnelMessage::Data` frame.
+const TUNNEL_CHUNK: usize = 64 * 1024;
+
+/// Bound for queued outbound tunnel frames.
+const FRAME_CHANNEL_CAPACITY: usize = 64;
+
+/// UDP vehicle discovery is disabled in tests so they never bind port 13400 or
+/// create a broadcast loop when both roles run on one machine.
+const UDP_DISCOVERY_ENABLED: bool = !cfg!(test);
 
 /// Network state changes surfaced to the UI loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,12 +159,13 @@ impl NetworkService {
 /// Connects to the relay and performs the handshake until `Paired`.
 ///
 /// Emits [`ConnectionStatus::Waiting`] as soon as the relay accepts the
-/// handshake and reports that the peer is still missing.
+/// handshake and reports that the peer is still missing. Returns the paired
+/// socket together with the capabilities advertised by the other peer.
 async fn connect_relay(
     session: &SessionCode,
     role: Role,
     events: &UnboundedSender<NetEvent>,
-) -> io::Result<TcpStream> {
+) -> io::Result<(TcpStream, Vec<String>)> {
     info!(
         "Connecting to relay {} (session {})...",
         session.server, session.session_id
@@ -167,6 +186,7 @@ async fn connect_relay(
         token: session.token.clone(),
         role,
         client: Some(CLIENT_NAME.to_owned()),
+        caps: vec![CAP_TUNNEL_FRAMES.to_owned()],
     });
 
     timeout(CONTROL_WRITE_TIMEOUT, write_message(&mut stream, &hello))
@@ -188,9 +208,16 @@ async fn connect_relay(
                 info!("Relay accepted session {session}; waiting for the peer...");
                 let _ = events.send(NetEvent::Status(ConnectionStatus::Waiting));
             }
-            ServerMessage::Paired { session } => {
+            ServerMessage::Paired { session, peer_caps } => {
                 info!("[OK] Relay paired session {session}.");
-                return Ok(stream);
+                if has_cap(&peer_caps, CAP_TUNNEL_FRAMES) {
+                    info!("[OK] Peer supports tunnel framing; UDP discovery forwarding is on.");
+                } else {
+                    info!(
+                        "Peer uses the raw tunnel; UDP discovery forwarding is disabled for this session."
+                    );
+                }
+                return Ok((stream, peer_caps));
             }
             ServerMessage::Error { code, message } => {
                 return Err(io::Error::new(
@@ -224,7 +251,7 @@ async fn car_session(
     cancel: &CancellationToken,
     events: &UnboundedSender<NetEvent>,
 ) -> io::Result<()> {
-    let relay = tokio::select! {
+    let (relay, peer_caps) = tokio::select! {
         () = cancel.cancelled() => return Err(cancelled_error()),
         result = connect_relay(session, Role::Car, events) => result?,
     };
@@ -238,6 +265,7 @@ async fn car_session(
         return hold_open(relay, cancel).await;
     }
 
+    let framed = has_cap(&peer_caps, CAP_TUNNEL_FRAMES);
     let vehicle = vehicle_address(session).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -246,7 +274,7 @@ async fn car_session(
     })?;
 
     info!("Dialing vehicle {vehicle}...");
-    let mut vehicle_stream = match timeout(
+    let vehicle_stream = match timeout(
         VEHICLE_CONNECT_TIMEOUT,
         TcpStream::connect(vehicle.as_str()),
     )
@@ -268,11 +296,17 @@ async fn car_session(
     };
 
     let _ = vehicle_stream.set_nodelay(true);
-    info!("[OK] Tunnel established: vehicle {vehicle} <-> relay.");
 
-    let mut relay = relay;
-    bridge(&mut relay, &mut vehicle_stream, "vehicle", cancel).await;
-    Ok(())
+    if framed {
+        info!("[OK] Framed tunnel established: vehicle {vehicle} <-> relay.");
+        car_framed(relay, vehicle_stream, cancel).await
+    } else {
+        info!("[OK] Tunnel established: vehicle {vehicle} <-> relay.");
+        let mut relay = relay;
+        let mut vehicle_stream = vehicle_stream;
+        bridge(&mut relay, &mut vehicle_stream, "vehicle", cancel).await;
+        Ok(())
+    }
 }
 
 /// Diag side: open the local listener, pair with the Car and bridge one client.
@@ -300,7 +334,7 @@ async fn diag_session(
     events: &UnboundedSender<NetEvent>,
 ) -> io::Result<()> {
     if hold {
-        let relay = tokio::select! {
+        let (relay, _peer_caps) = tokio::select! {
             () = cancel.cancelled() => return Err(cancelled_error()),
             result = connect_relay(session, Role::Diag, events) => result?,
         };
@@ -347,12 +381,20 @@ async fn serve_diag_inner(
     let listen = listener.local_addr()?;
     info!("[OK] Local DoIP listener on {listen}.");
 
-    let relay = tokio::select! {
+    let (relay, peer_caps) = tokio::select! {
         () = cancel.cancelled() => return Err(cancelled_error()),
         result = connect_relay(session, Role::Diag, events) => result?,
     };
 
     let _ = events.send(NetEvent::Status(ConnectionStatus::Connected));
+
+    if has_cap(&peer_caps, CAP_TUNNEL_FRAMES) {
+        info!(
+            "Relay paired with framing support. Waiting for ZDS/local diagnostic client on {listen}..."
+        );
+        return serve_diag_framed(listener, relay, cancel).await;
+    }
+
     info!("Relay paired. Waiting for ZDS/local diagnostic client on {listen}...");
     let (mut local, peer) = tokio::select! {
         () = cancel.cancelled() => return Err(cancelled_error()),
@@ -393,6 +435,304 @@ async fn bridge(
         ),
         Some(Err(error)) => warn!(local = local_name, %error, "Tunnel failed."),
         None => info!(local = local_name, "Tunnel stopped by cancellation."),
+    }
+}
+
+/// Car-side framed tunnel: DoIP bytes plus captured UDP announcements.
+async fn car_framed(
+    relay: TcpStream,
+    vehicle: TcpStream,
+    cancel: &CancellationToken,
+) -> io::Result<()> {
+    let (relay_read, relay_write) = relay.into_split();
+    let (vehicle_read, vehicle_write) = vehicle.into_split();
+    let (frames_tx, frames_rx) = mpsc::channel(FRAME_CHANNEL_CAPACITY);
+
+    let mut tasks: JoinSet<io::Result<()>> = JoinSet::new();
+    tasks.spawn(relay_frame_writer(relay_write, frames_rx));
+    tasks.spawn(car_relay_reader(relay_read, vehicle_write));
+    tasks.spawn(car_vehicle_reader(vehicle_read, frames_tx.clone()));
+
+    if UDP_DISCOVERY_ENABLED {
+        tasks.spawn(car_udp_capture(frames_tx.clone(), cancel.clone()));
+    }
+    drop(frames_tx);
+
+    let first = tokio::select! {
+        () = cancel.cancelled() => None,
+        result = tasks.join_next() => result,
+    };
+    report_task("car", first);
+
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+
+/// Writes every queued tunnel message to the relay.
+async fn relay_frame_writer(
+    mut relay: OwnedWriteHalf,
+    mut frames: mpsc::Receiver<TunnelMessage>,
+) -> io::Result<()> {
+    while let Some(message) = frames.recv().await {
+        write_tunnel_message(&mut relay, &message).await?;
+    }
+
+    let _ = relay.shutdown().await;
+    Ok(())
+}
+
+/// Car: relay frames to the vehicle; Diag-originated announcements are ignored.
+async fn car_relay_reader(mut relay: OwnedReadHalf, mut vehicle: OwnedWriteHalf) -> io::Result<()> {
+    while let Some(message) = read_tunnel_message(&mut relay).await? {
+        match message {
+            TunnelMessage::Data { payload } => {
+                vehicle.write_all(&payload).await?;
+                vehicle.flush().await?;
+            }
+            TunnelMessage::UdpBroadcast { .. } => {
+                warn!("Ignoring a UDP broadcast frame received by the Car side.");
+            }
+        }
+    }
+
+    let _ = vehicle.shutdown().await;
+    Ok(())
+}
+
+/// Car: chunks bytes from the vehicle into `Data` frames.
+async fn car_vehicle_reader(
+    mut vehicle: OwnedReadHalf,
+    frames: mpsc::Sender<TunnelMessage>,
+) -> io::Result<()> {
+    let mut buffer = vec![0_u8; TUNNEL_CHUNK];
+
+    loop {
+        let read = vehicle.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+
+        let message = TunnelMessage::Data {
+            payload: buffer[..read].to_vec(),
+        };
+        if frames.send(message).await.is_err() {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+/// Car: receives vehicle UDP announcements and queues them for the relay.
+async fn car_udp_capture(
+    frames: mpsc::Sender<TunnelMessage>,
+    cancel: CancellationToken,
+) -> io::Result<()> {
+    let socket = match udp::bind_capture().await {
+        Ok(socket) => socket,
+        Err(error) => {
+            warn!(
+                %error,
+                "UDP discovery disabled: could not bind 0.0.0.0:13400; continuing with the TCP tunnel."
+            );
+            // Stay alive so this task cannot be mistaken for a closed tunnel.
+            cancel.cancelled().await;
+            return Ok(());
+        }
+    };
+
+    info!("[OK] Listening for UDP DoIP announcements on 0.0.0.0:13400.");
+    let mut buffer = vec![0_u8; TUNNEL_CHUNK];
+
+    loop {
+        let (read, source) = tokio::select! {
+            () = cancel.cancelled() => break,
+            result = socket.recv_from(&mut buffer) => result?,
+        };
+
+        // Ignore our own replayed broadcast (ephemeral source port) if both
+        // roles happen to run on the same machine.
+        if !udp::is_vehicle_announcement(source) {
+            continue;
+        }
+
+        info!(%source, bytes = read, "Captured vehicle UDP DoIP announcement.");
+        let message = TunnelMessage::UdpBroadcast {
+            payload: buffer[..read].to_vec(),
+        };
+        if frames.send(message).await.is_err() {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+/// Diag: serve the local client while replaying UDP announcements immediately.
+async fn serve_diag_framed(
+    listener: TcpListener,
+    relay: TcpStream,
+    cancel: &CancellationToken,
+) -> io::Result<()> {
+    let listen = listener.local_addr()?;
+    let (relay_read, relay_write) = relay.into_split();
+    let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(FRAME_CHANNEL_CAPACITY);
+
+    let replay = if UDP_DISCOVERY_ENABLED {
+        match udp::bind_replay().await {
+            Ok(socket) => {
+                info!("[OK] UDP replay socket ready (broadcast enabled).");
+                Some(socket)
+            }
+            Err(error) => {
+                warn!(
+                    %error,
+                    "UDP replay disabled: could not create a broadcast socket; continuing with the TCP tunnel."
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Start the relay reader before accepting a local client: announcements must
+    // be replayed even while ZDS has not connected yet.
+    let mut tasks: JoinSet<io::Result<()>> = JoinSet::new();
+    tasks.spawn(diag_relay_reader(
+        relay_read,
+        data_tx,
+        replay,
+        cancel.clone(),
+    ));
+
+    let accepted = tokio::select! {
+        () = cancel.cancelled() => None,
+        result = tasks.join_next() => {
+            report_task("diag", result);
+            None
+        }
+        accepted = listener.accept() => Some(accepted?),
+    };
+
+    let Some((local, peer)) = accepted else {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        return Ok(());
+    };
+
+    info!(listen = %listen, "Diagnostic client connected from {peer}.");
+    let _ = local.set_nodelay(true);
+    info!("[OK] Tunnel established: relay <-> local client {peer}.");
+
+    let (local_read, local_write) = local.into_split();
+    tasks.spawn(diag_local_reader(local_read, relay_write));
+    tasks.spawn(diag_local_writer(local_write, data_rx));
+
+    let first = tokio::select! {
+        () = cancel.cancelled() => None,
+        result = tasks.join_next() => result,
+    };
+    report_task("diag", first);
+
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+
+/// Diag: read frames, forward `Data` to the local client and replay broadcasts.
+async fn diag_relay_reader(
+    mut relay: OwnedReadHalf,
+    data: mpsc::Sender<Vec<u8>>,
+    replay: Option<UdpSocket>,
+    cancel: CancellationToken,
+) -> io::Result<()> {
+    loop {
+        let message = tokio::select! {
+            () = cancel.cancelled() => return Ok(()),
+            result = read_tunnel_message(&mut relay) => result?,
+        };
+
+        let Some(message) = message else {
+            info!("Relay closed the framed tunnel.");
+            return Ok(());
+        };
+
+        match message {
+            TunnelMessage::Data { payload } => {
+                if data.send(payload).await.is_err() {
+                    info!("Local diagnostic client is gone; stopping the relay reader.");
+                    return Ok(());
+                }
+            }
+            TunnelMessage::UdpBroadcast { payload } => {
+                replay_announcement(replay.as_ref(), &payload).await;
+            }
+        }
+    }
+}
+
+/// Diag: replays one captured announcement as a UDP broadcast.
+async fn replay_announcement(replay: Option<&UdpSocket>, payload: &[u8]) {
+    let bytes = payload.len();
+
+    match replay {
+        Some(socket) => match udp::send_broadcast(socket, payload).await {
+            Ok(()) => info!(
+                bytes,
+                "Replayed vehicle UDP DoIP announcement to 255.255.255.255:13400."
+            ),
+            Err(error) => warn!(%error, bytes, "Failed to replay the UDP DoIP announcement."),
+        },
+        None => warn!(
+            bytes,
+            "UDP replay socket unavailable; dropping the vehicle announcement."
+        ),
+    }
+}
+
+/// Diag: chunks bytes from the local client into `Data` frames.
+async fn diag_local_reader(mut local: OwnedReadHalf, mut relay: OwnedWriteHalf) -> io::Result<()> {
+    let mut buffer = vec![0_u8; TUNNEL_CHUNK];
+
+    loop {
+        let read = local.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+
+        let message = TunnelMessage::Data {
+            payload: buffer[..read].to_vec(),
+        };
+        write_tunnel_message(&mut relay, &message).await?;
+    }
+
+    let _ = relay.shutdown().await;
+    Ok(())
+}
+
+/// Diag: writes `Data` payloads received from the relay to the local client.
+async fn diag_local_writer(
+    mut local: OwnedWriteHalf,
+    mut data: mpsc::Receiver<Vec<u8>>,
+) -> io::Result<()> {
+    while let Some(payload) = data.recv().await {
+        local.write_all(&payload).await?;
+        local.flush().await?;
+    }
+
+    let _ = local.shutdown().await;
+    Ok(())
+}
+
+/// Logs the outcome of the first tunnel task that finished.
+fn report_task(side: &str, outcome: Option<Result<io::Result<()>, JoinError>>) {
+    match outcome {
+        None => info!(side, "Tunnel stopped by cancellation."),
+        Some(Ok(Ok(()))) => info!(side, "Tunnel closed."),
+        Some(Ok(Err(error))) => warn!(side, %error, "Tunnel task failed."),
+        Some(Err(error)) => warn!(side, %error, "Tunnel task panicked."),
     }
 }
 
@@ -511,6 +851,7 @@ mod tests {
 
             assert_eq!(hello.role, Role::Car);
             assert_eq!(hello.session, "handshake-session");
+            assert!(has_cap(&hello.caps, CAP_TUNNEL_FRAMES));
 
             write_message(
                 &mut socket,
@@ -524,6 +865,7 @@ mod tests {
                 &mut socket,
                 &ServerMessage::Paired {
                     session: hello.session,
+                    peer_caps: Vec::new(),
                 },
             )
             .await
@@ -531,7 +873,7 @@ mod tests {
         });
 
         let (events, mut receiver) = mpsc::unbounded_channel();
-        let stream = connect_relay(
+        let (stream, peer_caps) = connect_relay(
             &session(address, "handshake-session", "token", Role::Car),
             Role::Car,
             &events,
@@ -540,7 +882,43 @@ mod tests {
         .expect("paired stream");
 
         assert!(stream.peer_addr().is_ok());
+        assert!(peer_caps.is_empty());
         assert!(drain(&mut receiver).contains(&NetEvent::Status(ConnectionStatus::Waiting)));
+        relay.await.expect("relay task");
+    }
+
+    #[tokio::test]
+    async fn handshake_reports_peer_capabilities() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+
+        let relay = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let ClientMessage::Hello(hello) = read_message::<ClientMessage, _>(&mut socket)
+                .await
+                .expect("read hello");
+
+            write_message(
+                &mut socket,
+                &ServerMessage::Paired {
+                    session: hello.session,
+                    peer_caps: vec![CAP_TUNNEL_FRAMES.to_owned()],
+                },
+            )
+            .await
+            .expect("write paired");
+        });
+
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let (_stream, peer_caps) = connect_relay(
+            &session(address, "caps-session", "token", Role::Diag),
+            Role::Diag,
+            &events,
+        )
+        .await
+        .expect("paired stream");
+
+        assert_eq!(peer_caps, vec![CAP_TUNNEL_FRAMES.to_owned()]);
         relay.await.expect("relay task");
     }
 

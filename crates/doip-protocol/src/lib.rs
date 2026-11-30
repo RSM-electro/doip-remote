@@ -12,11 +12,31 @@
 //!
 //! A client starts with [`ClientMessage::Hello`]. The server answers with
 //! [`ServerMessage::Waiting`], [`ServerMessage::Paired`] or
-//! [`ServerMessage::Error`]. After `Paired`, both sides switch to a raw byte
-//! stream: the relay never parses DoIP, it only forwards bytes.
+//! [`ServerMessage::Error`]. After `Paired`, both sides either use the optional
+//! [`TunnelMessage`] framing (when the peer advertised [`CAP_TUNNEL_FRAMES`]) or
+//! fall back to the original raw byte stream. The relay itself never parses
+//! DoIP or tunnel frames; it only forwards bytes.
 //!
 //! Control frames are limited to [`MAX_CONTROL_FRAME`] bytes. The length prefix
 //! is read before the body, so oversized frames are rejected without allocating.
+//!
+//! # Framed tunnel (optional)
+//!
+//! The original protocol switches to a raw byte stream after `Paired`. To carry
+//! out-of-band traffic (the vehicle's UDP DoIP announcement), both clients may
+//! advertise [`CAP_TUNNEL_FRAMES`] in [`Hello::caps`]. The server then echoes the
+//! other peer's capabilities in [`ServerMessage::Paired::peer_caps`] and both
+//! sides use [`TunnelMessage`] frames:
+//!
+//! ```text
+//! +----------+----------------+---------------------+
+//! | u8 kind  | u32 BE length  | payload (length B)  |
+//! +----------+----------------+---------------------+
+//! ```
+//!
+//! Framing is only used when **both** peers advertise the capability. If either
+//! side does not, both fall back to the original raw stream, so old clients and
+//! old servers keep working.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -44,6 +64,27 @@ pub const MAX_TOKEN_LEN: usize = 256;
 /// Maximum accepted client name length.
 pub const MAX_CLIENT_LEN: usize = 64;
 
+/// Maximum accepted number of advertised capabilities.
+pub const MAX_CAPS: usize = 8;
+
+/// Maximum accepted length of one capability name.
+pub const MAX_CAP_LEN: usize = 32;
+
+/// Capability: the peer understands [`TunnelMessage`] framing after pairing.
+///
+/// Advertise it in [`Hello::caps`]. The server reports the other peer's
+/// capabilities in [`ServerMessage::Paired::peer_caps`].
+pub const CAP_TUNNEL_FRAMES: &str = "tunnel_frames_v1";
+
+/// Largest payload accepted in one [`TunnelMessage`].
+pub const MAX_TUNNEL_PAYLOAD: usize = 1024 * 1024;
+
+/// [`TunnelMessage`] kind carrying ordinary DoIP bytes for the TCP bridge.
+pub const TUNNEL_KIND_DATA: u8 = 0x01;
+
+/// [`TunnelMessage`] kind carrying a captured UDP DoIP announcement.
+pub const TUNNEL_KIND_UDP_BROADCAST: u8 = 0x02;
+
 /// First message sent by a client that wants to join a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -58,6 +99,12 @@ pub struct Hello {
     /// Optional client name/version for server logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
+    /// Optional capabilities understood by this client.
+    ///
+    /// Old clients omit the field and old servers ignore it, so the addition is
+    /// backward compatible. See [`CAP_TUNNEL_FRAMES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caps: Vec<String>,
 }
 
 impl Hello {
@@ -84,8 +131,24 @@ impl Hello {
             }
         }
 
+        if self.caps.len() > MAX_CAPS || self.caps.iter().any(|cap| !valid_text(cap, MAX_CAP_LEN)) {
+            return Err(HelloError::InvalidCaps);
+        }
+
         Ok(())
     }
+
+    /// Returns `true` when this client advertised `cap`.
+    #[must_use]
+    pub fn has_cap(&self, cap: &str) -> bool {
+        has_cap(&self.caps, cap)
+    }
+}
+
+/// Returns `true` when `caps` contains `cap`.
+#[must_use]
+pub fn has_cap(caps: &[String], cap: &str) -> bool {
+    caps.iter().any(|advertised| advertised == cap)
 }
 
 /// Checks that a string is non-blank and within the byte limit.
@@ -110,10 +173,18 @@ pub enum ServerMessage {
         /// Session identifier.
         session: String,
     },
-    /// Both roles are present; the connection now carries raw bytes.
+    /// Both roles are present; the connection now carries tunnel bytes.
+    ///
+    /// When both peers advertised [`CAP_TUNNEL_FRAMES`], `peer_caps` lists the
+    /// other peer's capabilities and the connection carries [`TunnelMessage`]
+    /// frames. Otherwise `peer_caps` is empty and the original raw byte stream
+    /// is used.
     Paired {
         /// Session identifier.
         session: String,
+        /// Capabilities advertised by the other peer.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        peer_caps: Vec<String>,
     },
     /// The handshake failed; the server closes the connection afterwards.
     Error {
@@ -178,6 +249,9 @@ pub enum HelloError {
     /// The optional client name is too long.
     #[error("invalid client name: expected at most {MAX_CLIENT_LEN} bytes")]
     InvalidClient,
+    /// The advertised capability list is too long or contains invalid entries.
+    #[error("invalid capabilities: expected at most {MAX_CAPS} names of 1..={MAX_CAP_LEN} bytes")]
+    InvalidCaps,
 }
 
 /// Error produced while reading or writing a control frame.
@@ -259,6 +333,147 @@ where
     Ok(())
 }
 
+/// One frame on a tunnel that negotiated [`CAP_TUNNEL_FRAMES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelMessage {
+    /// Ordinary TCP bytes for the DoIP bridge.
+    Data {
+        /// Bytes read from the vehicle or the diagnostic client.
+        payload: Vec<u8>,
+    },
+    /// A captured UDP DoIP vehicle announcement to replay on the other side.
+    UdpBroadcast {
+        /// Raw UDP payload; the transport addresses are implied.
+        payload: Vec<u8>,
+    },
+}
+
+impl TunnelMessage {
+    /// Returns the wire kind byte.
+    #[must_use]
+    pub fn kind(&self) -> u8 {
+        match self {
+            Self::Data { .. } => TUNNEL_KIND_DATA,
+            Self::UdpBroadcast { .. } => TUNNEL_KIND_UDP_BROADCAST,
+        }
+    }
+
+    /// Returns the payload bytes.
+    #[must_use]
+    pub fn payload(&self) -> &[u8] {
+        match self {
+            Self::Data { payload } | Self::UdpBroadcast { payload } => payload,
+        }
+    }
+}
+
+/// Error produced while reading or writing a [`TunnelMessage`].
+#[derive(Debug, thiserror::Error)]
+pub enum TunnelError {
+    /// The underlying socket failed.
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    /// The frame kind is unknown.
+    #[error("unknown tunnel message kind 0x{kind:02x}")]
+    UnknownKind {
+        /// Observed kind byte.
+        kind: u8,
+    },
+    /// The payload exceeded [`MAX_TUNNEL_PAYLOAD`].
+    #[error("tunnel payload too large: {len} bytes (max {max})")]
+    TooLarge {
+        /// Observed payload length.
+        len: usize,
+        /// Maximum accepted payload length.
+        max: usize,
+    },
+    /// The payload was empty.
+    #[error("tunnel payload is empty")]
+    Empty,
+}
+
+impl From<TunnelError> for std::io::Error {
+    fn from(error: TunnelError) -> Self {
+        match error {
+            TunnelError::Io(error) => error,
+            other => Self::new(std::io::ErrorKind::InvalidData, other),
+        }
+    }
+}
+
+/// Reads one [`TunnelMessage`].
+///
+/// Returns `Ok(None)` on a clean EOF before a new frame starts. The kind and
+/// length are read before the payload, so oversized frames are rejected without
+/// allocating.
+pub async fn read_tunnel_message<R>(reader: &mut R) -> Result<Option<TunnelMessage>, TunnelError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut kind = [0_u8; 1];
+    match reader.read(&mut kind).await {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(error) => return Err(TunnelError::Io(error)),
+    }
+
+    let mut length = [0_u8; 4];
+    reader.read_exact(&mut length).await?;
+    let length = u32::from_be_bytes(length) as usize;
+
+    if length == 0 {
+        return Err(TunnelError::Empty);
+    }
+
+    if length > MAX_TUNNEL_PAYLOAD {
+        return Err(TunnelError::TooLarge {
+            len: length,
+            max: MAX_TUNNEL_PAYLOAD,
+        });
+    }
+
+    let mut payload = vec![0_u8; length];
+    reader.read_exact(&mut payload).await?;
+
+    let message = match kind[0] {
+        TUNNEL_KIND_DATA => TunnelMessage::Data { payload },
+        TUNNEL_KIND_UDP_BROADCAST => TunnelMessage::UdpBroadcast { payload },
+        kind => return Err(TunnelError::UnknownKind { kind }),
+    };
+
+    Ok(Some(message))
+}
+
+/// Writes one [`TunnelMessage`] and flushes it.
+pub async fn write_tunnel_message<W>(
+    writer: &mut W,
+    message: &TunnelMessage,
+) -> Result<(), TunnelError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let payload = message.payload();
+
+    if payload.is_empty() {
+        return Err(TunnelError::Empty);
+    }
+
+    if payload.len() > MAX_TUNNEL_PAYLOAD {
+        return Err(TunnelError::TooLarge {
+            len: payload.len(),
+            max: MAX_TUNNEL_PAYLOAD,
+        });
+    }
+
+    let length = u32::try_from(payload.len()).expect("tunnel payload length fits into u32");
+    writer.write_all(&[message.kind()]).await?;
+    writer.write_all(&length.to_be_bytes()).await?;
+    writer.write_all(payload).await?;
+    writer.flush().await?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +486,7 @@ mod tests {
             token: "token-1".to_owned(),
             role,
             client: Some("test-client/0.1.0".to_owned()),
+            caps: Vec::new(),
         }
     }
 
@@ -295,6 +511,7 @@ mod tests {
             },
             ServerMessage::Paired {
                 session: "session-1".to_owned(),
+                peer_caps: Vec::new(),
             },
             ServerMessage::error(ErrorCode::TokenMismatch, "token mismatch"),
         ] {
@@ -311,6 +528,7 @@ mod tests {
             &mut sender,
             &ServerMessage::Paired {
                 session: "s".to_owned(),
+                peer_caps: Vec::new(),
             },
         )
         .await
@@ -398,5 +616,130 @@ mod tests {
         assert_eq!(json["v"], PROTOCOL_VERSION);
         assert_eq!(json["role"], "car");
         assert_eq!(json["session"], "session-1");
+    }
+
+    #[tokio::test]
+    async fn tunnel_messages_roundtrip() {
+        let (mut sender, mut receiver) = duplex(4096);
+
+        for message in [
+            TunnelMessage::Data {
+                payload: b"doip bytes".to_vec(),
+            },
+            TunnelMessage::UdpBroadcast {
+                payload: vec![0x02, 0xfd, 0x00, 0x04],
+            },
+        ] {
+            write_tunnel_message(&mut sender, &message).await.unwrap();
+            let decoded = read_tunnel_message(&mut receiver).await.unwrap();
+            assert_eq!(decoded, Some(message));
+        }
+    }
+
+    #[tokio::test]
+    async fn tunnel_frame_has_kind_and_big_endian_length() {
+        let (mut sender, mut receiver) = duplex(64);
+        write_tunnel_message(
+            &mut sender,
+            &TunnelMessage::Data {
+                payload: b"hi".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut frame = [0_u8; 7];
+        receiver.read_exact(&mut frame).await.unwrap();
+
+        assert_eq!(frame, [TUNNEL_KIND_DATA, 0, 0, 0, 2, b'h', b'i']);
+    }
+
+    #[tokio::test]
+    async fn tunnel_clean_eof_returns_none() {
+        let (sender, mut receiver) = duplex(64);
+        drop(sender);
+
+        assert_eq!(read_tunnel_message(&mut receiver).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn tunnel_rejects_unknown_kind() {
+        let (mut sender, mut receiver) = duplex(64);
+        sender.write_all(&[0x7f]).await.unwrap();
+        sender.write_all(&2_u32.to_be_bytes()).await.unwrap();
+        sender.write_all(b"xx").await.unwrap();
+
+        let error = read_tunnel_message(&mut receiver).await.unwrap_err();
+        assert!(matches!(error, TunnelError::UnknownKind { kind: 0x7f }));
+    }
+
+    #[tokio::test]
+    async fn tunnel_rejects_oversized_payload_without_reading_it() {
+        let (mut sender, mut receiver) = duplex(64);
+        sender.write_all(&[TUNNEL_KIND_DATA]).await.unwrap();
+        let length = u32::try_from(MAX_TUNNEL_PAYLOAD + 1).unwrap();
+        sender.write_all(&length.to_be_bytes()).await.unwrap();
+
+        let error = read_tunnel_message(&mut receiver).await.unwrap_err();
+        assert!(matches!(error, TunnelError::TooLarge { .. }));
+    }
+
+    #[tokio::test]
+    async fn tunnel_rejects_empty_payload() {
+        let (mut sender, mut receiver) = duplex(64);
+        sender.write_all(&[TUNNEL_KIND_DATA]).await.unwrap();
+        sender.write_all(&0_u32.to_be_bytes()).await.unwrap();
+
+        let error = read_tunnel_message(&mut receiver).await.unwrap_err();
+        assert!(matches!(error, TunnelError::Empty));
+    }
+
+    #[test]
+    fn legacy_hello_without_caps_deserializes() {
+        let legacy = br#"{"type":"hello","v":1,"session":"s","token":"t","role":"car"}"#;
+        let ClientMessage::Hello(hello) = serde_json::from_slice(legacy).unwrap();
+
+        assert!(hello.caps.is_empty());
+        assert!(!hello.has_cap(CAP_TUNNEL_FRAMES));
+    }
+
+    #[test]
+    fn legacy_paired_without_peer_caps_deserializes() {
+        let legacy = br#"{"type":"paired","session":"s"}"#;
+        let message: ServerMessage = serde_json::from_slice(legacy).unwrap();
+
+        match message {
+            ServerMessage::Paired { peer_caps, .. } => assert!(peer_caps.is_empty()),
+            other => panic!("expected paired, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn capabilities_are_serialized_when_present() {
+        let mut hello = hello(Role::Car);
+        hello.caps = vec![CAP_TUNNEL_FRAMES.to_owned()];
+
+        let json = serde_json::to_value(ClientMessage::Hello(hello)).unwrap();
+        assert_eq!(json["caps"][0], CAP_TUNNEL_FRAMES);
+        assert!(has_cap(&[CAP_TUNNEL_FRAMES.to_owned()], CAP_TUNNEL_FRAMES));
+    }
+
+    #[test]
+    fn validates_capabilities() {
+        let mut message = hello(Role::Diag);
+        message.caps = (0..=MAX_CAPS).map(|index| format!("cap-{index}")).collect();
+        assert_eq!(message.validate(), Err(HelloError::InvalidCaps));
+
+        let mut message = hello(Role::Diag);
+        message.caps = vec!["x".repeat(MAX_CAP_LEN + 1)];
+        assert_eq!(message.validate(), Err(HelloError::InvalidCaps));
+
+        let mut message = hello(Role::Diag);
+        message.caps = vec!["   ".to_owned()];
+        assert_eq!(message.validate(), Err(HelloError::InvalidCaps));
+
+        let mut message = hello(Role::Diag);
+        message.caps = vec![CAP_TUNNEL_FRAMES.to_owned()];
+        assert!(message.validate().is_ok());
     }
 }

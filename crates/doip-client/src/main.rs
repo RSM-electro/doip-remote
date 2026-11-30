@@ -9,6 +9,7 @@ mod drivers;
 mod logging;
 mod net;
 mod tui;
+mod udp;
 mod ui;
 
 use std::{

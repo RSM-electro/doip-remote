@@ -27,6 +27,7 @@ pub(crate) struct Peer {
 struct PendingPeer {
     stream: TcpStream,
     peer: SocketAddr,
+    caps: Vec<String>,
 }
 
 struct Session {
@@ -134,6 +135,7 @@ async fn handle(
     let pending = PendingPeer {
         stream: peer.stream,
         peer: peer.peer,
+        caps: peer.hello.caps,
     };
 
     match role {
@@ -145,11 +147,16 @@ async fn handle(
         let mut car = session.car.take().expect("car slot present");
         let mut diag = session.diag.take().expect("diag slot present");
 
-        let paired = ServerMessage::Paired {
+        let car_paired = ServerMessage::Paired {
             session: session_id.clone(),
+            peer_caps: diag.caps.clone(),
         };
-        let car_sent = send(&mut car.stream, &paired).await;
-        let diag_sent = send(&mut diag.stream, &paired).await;
+        let diag_paired = ServerMessage::Paired {
+            session: session_id.clone(),
+            peer_caps: car.caps.clone(),
+        };
+        let car_sent = send(&mut car.stream, &car_paired).await;
+        let diag_sent = send(&mut diag.stream, &diag_paired).await;
 
         if car_sent && diag_sent {
             info!(
