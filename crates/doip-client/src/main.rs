@@ -323,6 +323,7 @@ async fn main() -> ExitCode {
         app.admin_status = drivers::is_admin();
         let status = drivers::check_all();
         app.set_driver_status(status.npcap_installed, status.loopback_installed);
+        app.set_firewall_status(status.firewall_installed);
         status.is_all_ok()
     };
 
@@ -411,6 +412,10 @@ fn log_startup_status(app: &App, drivers_ok: bool, config: &ClientConfig) {
         "Driver check: Npcap — {}, Loopback — {}",
         ready_tag(app.npcap_status),
         ready_tag(app.loopback_status)
+    );
+    info!(
+        "Firewall check: UDP 13400 rule — {}",
+        ready_tag(app.firewall_status)
     );
 
     if drivers_ok {
@@ -739,6 +744,7 @@ fn handle_install_event(app: &mut App, event: InstallEvent) {
 
             let status = drivers::check_all();
             app.set_driver_status(status.npcap_installed, status.loopback_installed);
+            app.set_firewall_status(status.firewall_installed);
 
             match result {
                 Ok(()) => info!("[OK] Installation complete. Check the status panel."),
@@ -746,9 +752,10 @@ fn handle_install_event(app: &mut App, event: InstallEvent) {
             }
 
             info!(
-                "Npcap — {}, Loopback — {}",
+                "Npcap — {}, Loopback — {}, Firewall — {}",
                 ready_tag(app.npcap_status),
-                ready_tag(app.loopback_status)
+                ready_tag(app.loopback_status),
+                ready_tag(app.firewall_status)
             );
         }
     }
@@ -882,6 +889,7 @@ fn confirm_cleanup(
     app.apply_cleanup_status(
         status.npcap_installed,
         status.loopback_installed,
+        status.firewall_installed,
         logging::log_file_path().is_file(),
     );
     app.is_cleaned_up = true;
@@ -942,6 +950,7 @@ fn cleanup_sequence(
     app.apply_cleanup_status(
         status.npcap_installed,
         status.loopback_installed,
+        status.firewall_installed,
         logging::log_file_path().is_file(),
     );
 

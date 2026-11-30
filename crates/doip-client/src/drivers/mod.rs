@@ -21,6 +21,8 @@ use std::{
 
 use tokio::sync::mpsc::UnboundedSender;
 
+pub mod firewall;
+
 /// Child processes must not share the TUI console. Installers such as
 /// `NPFInstall.exe` change the console title and hide the console window while
 /// they run, which makes the still-alive TUI look like it was closed.
@@ -48,10 +50,15 @@ pub struct DriverStatus {
     pub npcap_installed: bool,
     /// Whether a Loopback / KM-TEST network adapter is present.
     pub loopback_installed: bool,
+    /// Whether the inbound UDP `13400` firewall rule is present.
+    pub firewall_installed: bool,
 }
 
 impl DriverStatus {
     /// Returns `true` when every required driver is available.
+    ///
+    /// The firewall rule is tracked separately: it is not a driver, and the
+    /// installer must still ensure it when both drivers are already present.
     #[must_use]
     pub fn is_all_ok(&self) -> bool {
         self.npcap_installed && self.loopback_installed
@@ -96,6 +103,10 @@ pub enum DriverError {
         /// Exit status returned by the installer.
         status: ExitStatus,
     },
+
+    /// The Windows Firewall rule could not be created or removed.
+    #[error("firewall rule management failed: {0}")]
+    Firewall(String),
 }
 
 /// Removes the L2 drivers.
@@ -114,12 +125,25 @@ pub fn remove_all() -> Result<(), DriverError> {
     let npcap = uninstall_npcap();
     let loopback = remove_loopback();
 
-    match (npcap, loopback) {
+    let driver_result = match (npcap, loopback) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Err(npcap_error), Err(loopback_error)) => {
             tracing::warn!("Loopback removal also failed: {loopback_error}");
             Err(npcap_error)
+        }
+    };
+
+    // The firewall rule is independent of the drivers: remove it even when a
+    // driver uninstall failed.
+    let firewall_result = firewall::remove_rule().map_err(DriverError::Firewall);
+
+    match (driver_result, firewall_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(driver_error), Err(firewall_error)) => {
+            tracing::warn!("Firewall removal also failed: {firewall_error}");
+            Err(driver_error)
         }
     }
 }
@@ -221,6 +245,7 @@ pub fn check_all() -> DriverStatus {
     DriverStatus {
         npcap_installed: npcap_installed(),
         loopback_installed: loopback_installed(),
+        firewall_installed: firewall::rule_exists(),
     }
 }
 
@@ -233,6 +258,7 @@ pub fn check_all() -> DriverStatus {
     DriverStatus {
         npcap_installed: false,
         loopback_installed: false,
+        firewall_installed: false,
     }
 }
 
@@ -257,22 +283,24 @@ fn install_all_blocking() -> Result<(), DriverError> {
     let status = check_all();
     if status.is_all_ok() {
         tracing::info!("[OK] All drivers are already installed.");
-        return Ok(());
+    } else {
+        if status.npcap_installed {
+            tracing::info!("Npcap is already installed, skipping.");
+        } else {
+            tracing::info!("Npcap not found. Downloading installer from npcap.com...");
+            install_npcap()?;
+        }
+
+        if status.loopback_installed {
+            tracing::info!("Loopback adapter is already installed, skipping.");
+        } else {
+            tracing::info!("KM-TEST Loopback Adapter not found. Starting installation...");
+            install_loopback()?;
+        }
     }
 
-    if status.npcap_installed {
-        tracing::info!("Npcap is already installed, skipping.");
-    } else {
-        tracing::info!("Npcap not found. Downloading installer from npcap.com...");
-        install_npcap()?;
-    }
-
-    if status.loopback_installed {
-        tracing::info!("Loopback adapter is already installed, skipping.");
-    } else {
-        tracing::info!("KM-TEST Loopback Adapter not found. Starting installation...");
-        install_loopback()?;
-    }
+    // Ensure the UDP 13400 rule even when both drivers were already present.
+    firewall::ensure_rule_exists().map_err(DriverError::Firewall)?;
 
     Ok(())
 }
@@ -875,21 +903,25 @@ mod tests {
         assert!(DriverStatus {
             npcap_installed: true,
             loopback_installed: true,
+            firewall_installed: false,
         }
         .is_all_ok());
         assert!(!DriverStatus {
             npcap_installed: true,
             loopback_installed: false,
+            firewall_installed: true,
         }
         .is_all_ok());
         assert!(!DriverStatus {
             npcap_installed: false,
             loopback_installed: true,
+            firewall_installed: true,
         }
         .is_all_ok());
         assert!(!DriverStatus {
             npcap_installed: false,
             loopback_installed: false,
+            firewall_installed: false,
         }
         .is_all_ok());
     }
@@ -910,6 +942,7 @@ mod tests {
 
         assert!(!status.npcap_installed);
         assert!(!status.loopback_installed);
+        assert!(!status.firewall_installed);
         assert!(!status.is_all_ok());
     }
 

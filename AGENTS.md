@@ -11,8 +11,9 @@ and record important architecture decisions as they are made.
 - **Date:** 2026-11-30
 - **Phase:** UDP vehicle-announcement forwarding is implemented behind an
   optional tunnel-framing capability, so ZDS can discover the remote Zeekr while
-  the existing TCP bridge keeps working. TLS/encryption is still the next backend
-  milestone.
+  the existing TCP bridge keeps working. The Windows Firewall rule for inbound
+  UDP `13400` is created/removed with the driver lifecycle. TLS/encryption is
+  still the next backend milestone.
 - **Done:** Stage 6/6 — `--mock` mode and final verification. The client is now a
   ratatui dashboard with a menu, dot-aligned status panel, scrolling log console,
   background driver installation, UAC gate and a cleanup modal. `inquire` is gone.
@@ -222,10 +223,25 @@ and record important architecture decisions as they are made.
   an old relay fall back to the original raw byte stream, so the TCP proxy stays
   compatible. 103 workspace tests pass; UDP is disabled in test builds to avoid
   binding port `13400` or looping broadcasts when both roles share a host.
+  **Firewall rule lifecycle (2026-11-30):** Windows Firewall blocks inbound UDP
+  `13400` by default, which silently drops the vehicle announcements. The client
+  now manages an inbound allow rule named `DoIP Remote UDP 13400` (UDP, local
+  port `13400`, Domain + Private + Public) through the `windows_firewall` crate.
+  `drivers::install_all_blocking` calls `firewall::ensure_rule_exists()` after
+  Npcap and Loopback are in place — including the "both drivers already
+  installed" path — and `drivers::remove_all()` calls `firewall::remove_rule()`
+  even when a driver uninstall fails. The rule is idempotent, so pressing
+  `1. Install Drivers` again repairs a missing rule. Non-Windows builds use
+  no-op stubs (`ensure`/`remove` return `Ok(())`, `rule_exists` is `false`). The
+  status panel gained a `Firewall` row (green `[OK]` / red `[MISSING]`), and
+  `drivers_ready()` now requires the rule too, so a missing rule re-enables the
+  install action. Logs: `[INFO] Firewall rule ensured for UDP 13400` and
+  `[INFO] Firewall rule removed`.
 - **Next Step:** Deploy the updated `doip-server` to the VPS, then test real ZDS
   discovery. The new capability exchange needs the new server: an old relay omits
   `Paired.peer_caps`, so the clients log the raw-tunnel fallback and keep UDP
-  forwarding off. Optional hardening before TLS: accept a new ZDS connection
+  forwarding off. The Car-side firewall rule is now created/removed with the
+  driver lifecycle, so inbound UDP `13400` should work after menu `1`. Optional hardening before TLS: accept a new ZDS connection
   after the first one closes without restarting the session (currently one tunnel
   serves one local DoIP connection) and auto-detect the vehicle IP from the
   captured announcements. If ZDS still does not list the car, check the replayed
@@ -241,7 +257,8 @@ and record important architecture decisions as they are made.
   relay protocol, server and deployment checkpoints, client relay integration,
   and the native VPS binary redeploy, and the finalized client relay + Windows
   `windows-gnu` build, the plaintext L4 proxy for ZDS testing, the vehicle
-  Ethernet discovery capture, and UDP broadcast forwarding for ZDS discovery.
+  Ethernet discovery capture, UDP broadcast forwarding for ZDS discovery, and
+  the Windows Firewall rule lifecycle.
 
 ## Architecture
 
@@ -287,7 +304,7 @@ doip-remote/
 │           ├── tui.rs         # Terminal init/restore, panic hook, key reader
 │           ├── logging.rs     # File + in-memory log layers
 │           ├── net.rs         # Cancellation token, network tasks, shutdown
-│           └── drivers/mod.rs # Npcap/Loopback detection and installation
+│           └── drivers/       # Npcap/Loopback detection, installation and firewall
 ├── deploy/           # systemd unit and deployment notes
 ├── .github/workflows/ # CI: build + test on Ubuntu and Windows
 ├── Cargo.toml         # Cargo workspace
@@ -456,8 +473,10 @@ Interim L4 workaround so ZDS can see the vehicle without an L2/Npcap bridge.
   the announcement is the next fallback if discovery still fails.
 - **Firewall caveat:** the Car receives inbound UDP on `13400`, so Windows
   Firewall must allow `doip-client.exe` (or UDP `13400`) on the Ethernet profile.
-  If the log shows the listener but no `Captured …` lines, check the firewall and
-  confirm the cable/adapter still sees the vehicle broadcast with `pktmon`.
+  This is now automated: menu `1` ensures the `DoIP Remote UDP 13400` rule and
+  cleanup removes it. If the log still shows the listener but no `Captured …`
+  lines, verify the `Firewall [OK]` row, then confirm the cable/adapter still
+  sees the vehicle broadcast with `pktmon`.
 
 ## Current TUI behavior
 
@@ -474,12 +493,13 @@ Interim L4 workaround so ZDS can see the vehicle without an L2/Npcap bridge.
     adapter name/description for `Loopback`/`KM-TEST` via `Get-NetAdapter`
     (`netsh` fallback). Admin rights are probed with `net session`.
   - Linux/non-Windows: stub returning `false`/`false`; admin is `false`.
-- **Status panel:** `Admin Rights`, `Npcap` and `Loopback` (green `[OK]` / red
-  `[MISSING]` — a missing value is **never** green), `Log File` (green `[EXISTS]`
-  / red `[MISSING]`, based on `doip-remote.log`), and `Connection` (red
-  `[DISCONNECTED]`, yellow `[CONNECTING]` during the TCP connect/handshake,
-  yellow `[WAITING]` while the relay waits for the peer, green `[CONNECTED ✓]`
-  as soon as the relay is paired and the L4 proxy is running).
+- **Status panel:** `Admin Rights`, `Npcap`, `Loopback` and `Firewall` (green
+  `[OK]` / red `[MISSING]` — a missing value is **never** green), `Log File`
+  (green `[EXISTS]` / red `[MISSING]`, based on `doip-remote.log`), and
+  `Connection` (red `[DISCONNECTED]`, yellow `[CONNECTING]` during the TCP
+  connect/handshake, yellow `[WAITING]` while the relay waits for the peer,
+  green `[CONNECTED ✓]` as soon as the relay is paired and the L4 proxy is
+  running). `Firewall` tracks the inbound UDP `13400` rule.
 - **Menu:** `1. Install Drivers` / `2. I am near the car (Car)` /
   `3. I am a diagnostician (Diag)` / `4. Uninstall drivers and logs` (red) /
   `5. Exit`.
@@ -508,8 +528,10 @@ Interim L4 workaround so ZDS can see the vehicle without an L2/Npcap bridge.
   `%SystemRoot%\INF\netloop.inf` (flags
   `INSTALLFLAG_FORCE | INSTALLFLAG_NONINTERACTIVE`); the reboot flag and any
   SetupAPI HRESULT are logged. The menu is locked meanwhile and statuses refresh
-  afterwards. Without admin rights the action only logs an instruction to
-  restart as Administrator.
+  afterwards. After the drivers are in place (or were already installed), the
+  inbound UDP `13400` firewall rule is created and the `Firewall` row turns
+  green. Without admin rights the action only logs an instruction to restart as
+  Administrator.
 - **Car:** generates a `DT1-...` code with the configured relay address,
   immediately starts the Car network session (relay pairing, vehicle dial-out,
   bridge), logs the code and opens a popup where it is rendered in green. `Enter`
@@ -529,15 +551,18 @@ Interim L4 workaround so ZDS can see the vehicle without an L2/Npcap bridge.
 - **Uninstall drivers and logs:** opens a confirmation popup (`Enter` confirms,
   `Esc` cancels; `Esc` only closes the modal). Confirmed cleanup is panic-safe
   (`catch_unwind`) and never exits/quits. Sequence: (1) cancel `CancellationToken`
-  to disconnect sockets, (2) remove Npcap/Loopback using console-isolated child
-  processes, (3) swap file logger to a no-op sink, drop the old appender guard,
+  to disconnect sockets, (2) remove Npcap/Loopback and the `DoIP Remote UDP
+  13400` firewall rule using console-isolated child processes (the firewall
+  removal is attempted even if a driver uninstall fails), (3) swap file logger
+  to a no-op sink, drop the old appender guard,
   delete `doip-remote.log`, log `[INFO] Logging disabled, log file deleted`,
   (4) force driver/log status refresh, (5) re-show/re-title the console, re-enable
   raw mode and redraw, (6) set `is_cleaned_up=true`. Menu items 1-4 render
   DarkGray and inputs/hotkeys are ignored; only `5. Exit` remains active.
   Post-cleanup `Esc`/`q` are ignored and a stray `should_quit` without
   `exit_requested` is cleared. Statuses refresh to `Npcap [MISSING]` /
-  `Loopback [MISSING]` / `Log File [MISSING]` / `Connection [DISCONNECTED]`.
+  `Loopback [MISSING]` / `Firewall [MISSING]` / `Log File [MISSING]` /
+  `Connection [DISCONNECTED]`.
   Later tracing calls continue through the in-memory UI layer and a kept-alive
   no-op file writer.
 - **Exit:** if a session is starting or connected (`session_active`), shows a
@@ -752,6 +777,16 @@ cargo clippy -p doip-client --all-targets --target x86_64-pc-windows-msvc -- -D 
   `cargo fmt --all --check` are clean; `cargo build --workspace --release` is OK.
   Runtime verification against the Zeekr is still pending, and the public relay
   must be rebuilt/deployed so the clients negotiate `tunnel_frames_v1`.
+- Firewall rule lifecycle (2026-11-30): `cargo test --workspace` — 107 tests pass
+  (51 client, 17 core, 19 protocol, 1 + 4 server unit, 14 relay, 1 doctest);
+  `cargo clippy --workspace --all-targets -- -D warnings` and
+  `cargo fmt --all --check` are clean. Windows compile checks with the new
+  dependency: `cargo check` and `cargo clippy -p doip-client --all-targets
+  --target x86_64-pc-windows-msvc -- -D warnings` are clean (only the expected
+  `llvm-rc` warning). The refreshed `windows-gnu` `.exe` (14 MB, sha256
+  `29fa650c9e928311ebb061f79d4f09f2fb1d669680f573ac71d178e2b64b0778`) includes
+  the firewall lifecycle. The rule was not runtime-tested on Windows from this
+  host (no Windows/Wine); it requires the elevated build.
 
 ## Environment notes
 
@@ -764,8 +799,9 @@ cargo clippy -p doip-client --all-targets --target x86_64-pc-windows-msvc -- -D 
 - Workspace `rust-version` is `1.89`; CI uses the stable channel.
 - `reqwest` is a Windows-only target dependency; Linux builds do not compile it.
   Driver installation requires administrator rights on Windows.
-- Windows-only crates: `windows 0.62` (newdev API) and `arboard 3.7` (clipboard,
-  also cross-platform). `tokio-util 0.7` provides `CancellationToken`.
+- Windows-only crates: `windows 0.62` (newdev API), `windows_firewall 0.8`
+  (inbound UDP `13400` rule) and `arboard 3.7` (clipboard, also cross-platform).
+  `tokio-util 0.7` provides `CancellationToken`.
 - Build dependencies (`crates/doip-client`): `embed-resource 3.0` and
   `image 0.25` (PNG only). `build.rs` generates the `.ico` itself, so no manual
   conversion is needed.

@@ -189,6 +189,7 @@ fn draw_statuses(frame: &mut Frame, area: Rect, app: &App) {
     let admin = ok_line("Admin Rights", app.admin_status, width);
     let npcap = ok_line("Npcap", app.npcap_status, width);
     let loopback = ok_line("Loopback", app.loopback_status, width);
+    let firewall = ok_line("Firewall", app.firewall_status, width);
     let log_file = presence_line(
         "Log File",
         app.log_file_exists,
@@ -230,7 +231,7 @@ fn draw_statuses(frame: &mut Frame, area: Rect, app: &App) {
         ),
     };
 
-    let lines = vec![admin, npcap, loopback, log_file, connection];
+    let lines = vec![admin, npcap, loopback, firewall, log_file, connection];
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -571,6 +572,7 @@ mod tests {
             ok_line("Admin Rights", false, 30),
             ok_line("Npcap", false, 30),
             ok_line("Loopback", false, 30),
+            ok_line("Firewall", false, 30),
             presence_line("Log File", false, "[EXISTS]", "[MISSING]", 30),
         ] {
             let value = line.spans.last().expect("status value");

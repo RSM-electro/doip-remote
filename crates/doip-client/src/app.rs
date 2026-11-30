@@ -107,6 +107,8 @@ pub struct App {
     pub npcap_status: bool,
     /// Whether the Loopback adapter is present.
     pub loopback_status: bool,
+    /// Whether the inbound UDP `13400` firewall rule is present.
+    pub firewall_status: bool,
     /// Tunnel state shown in the status panel.
     pub connection_status: ConnectionStatus,
     /// A Car/Diag network session is starting or running.
@@ -146,6 +148,7 @@ impl App {
             admin_status: false,
             npcap_status: false,
             loopback_status: false,
+            firewall_status: false,
             connection_status: ConnectionStatus::Disconnected,
             session_active: false,
             logs,
@@ -207,10 +210,15 @@ impl App {
         self.loopback_status = loopback;
     }
 
-    /// Whether every driver is available.
+    /// Updates the firewall flag from a fresh probe.
+    pub fn set_firewall_status(&mut self, present: bool) {
+        self.firewall_status = present;
+    }
+
+    /// Whether every driver and the UDP `13400` firewall rule are available.
     #[must_use]
     pub fn drivers_ready(&self) -> bool {
-        self.npcap_status && self.loopback_status
+        self.npcap_status && self.loopback_status && self.firewall_status
     }
 
     /// Updates the log-file flag shown in the status panel.
@@ -236,8 +244,15 @@ impl App {
     /// refreshes the values shown in the status panel. In particular it never
     /// touches [`App::should_quit`] or the confirmation popup state, so the main
     /// event loop keeps running and the user decides when to exit.
-    pub fn apply_cleanup_status(&mut self, npcap: bool, loopback: bool, log_exists: bool) {
+    pub fn apply_cleanup_status(
+        &mut self,
+        npcap: bool,
+        loopback: bool,
+        firewall: bool,
+        log_exists: bool,
+    ) {
         self.set_driver_status(npcap, loopback);
+        self.set_firewall_status(firewall);
         self.set_log_file_exists(log_exists);
         self.finish_session();
 
@@ -280,6 +295,7 @@ impl App {
         self.admin_status = true;
         self.npcap_status = true;
         self.loopback_status = true;
+        self.firewall_status = true;
         self.connection_status = ConnectionStatus::Disconnected;
     }
 }
@@ -368,15 +384,17 @@ mod tests {
     fn cleanup_status_refresh_does_not_quit_the_app() {
         let mut app = app();
         app.set_driver_status(true, true);
+        app.set_firewall_status(true);
         app.set_log_file_exists(true);
         app.connection_status = ConnectionStatus::Connected;
         app.session_active = true;
         app.show_confirm_delete = true;
 
-        app.apply_cleanup_status(false, false, false);
+        app.apply_cleanup_status(false, false, false, false);
 
         assert!(!app.npcap_status);
         assert!(!app.loopback_status);
+        assert!(!app.firewall_status);
         assert!(!app.log_file_exists);
         assert_eq!(app.connection_status, ConnectionStatus::Disconnected);
         assert!(!app.session_active);
@@ -406,15 +424,19 @@ mod tests {
     }
 
     #[test]
-    fn driver_status_combines_both_flags() {
+    fn driver_status_combines_all_prerequisites() {
         let mut app = app();
+
+        app.set_driver_status(true, true);
+        assert!(!app.drivers_ready());
+        assert!(!app.firewall_status);
+
+        app.set_firewall_status(true);
+        assert!(app.drivers_ready());
 
         app.set_driver_status(true, false);
         assert!(!app.drivers_ready());
         assert!(app.npcap_status && !app.loopback_status);
-
-        app.set_driver_status(true, true);
-        assert!(app.drivers_ready());
     }
 
     #[test]
@@ -425,6 +447,7 @@ mod tests {
         assert!(app.admin_status);
         assert!(app.npcap_status);
         assert!(app.loopback_status);
+        assert!(app.firewall_status);
         assert!(app.drivers_ready());
         assert_eq!(app.connection_status, ConnectionStatus::Disconnected);
     }
