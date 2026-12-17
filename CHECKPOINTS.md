@@ -90,11 +90,22 @@ Other private IPs are test examples only (`crates/doip-client/src/main.rs` tests
 
 ## Stage 6 — Optional `DOIP_CAR_BIND_IP` local bind
 
-- **Status:** in_progress
+- **Status:** done
 - **Timestamp:** 2026-12-17T19:55:20+03:00
-- **What changes:** Parse `DOIP_CAR_BIND_IP` as IPv4 (warn/ignore invalid); pass
-  bind IP from config to Car session; when set bind a `TcpSocket` before
-  connecting and log the bound address; when unset keep `TcpStream::connect`
-  behavior. Add parsing unit test and docs.
-- **Next action:** edit `main.rs`, `net.rs`, README/AGENTS; run tests; commit
-  Stage 6.
+- **Commit:** 6386ff86e13c8b1d0ec23cd9cb122e664606c761
+- **Summary:** Added `DOIP_CAR_BIND_IP` IPv4 parser/config plumbing; when set,
+  Car binds a `TcpSocket` before connect, logs the bound address, and uses the
+  bound IP for failure source-IP probing; default path unchanged. Added parsing
+  test and docs. Client tests 56 pass, clippy clean.
+
+## Stage 7 — Structured close reason Car → Diag
+
+- **Status:** in_progress
+- **Timestamp:** 2026-12-17T19:56:52+03:00
+- **What changes:** Add `close_reason_v1` capability, tunnel kind `0x03` carrying
+  `{"reason":"...","detail":"..."}` (`CloseReason`), advertised by both clients;
+  Car sends a close reason when vehicle target/dial fails if the peer supports
+  both caps; Diag logs the received reason on tunnel close; other kind-1/2
+  framing and relay transparency stay unchanged.
+- **Next action:** edit `doip-protocol/src/lib.rs`, client `net.rs`, docs; add
+  serde test; run workspace tests; commit Stage 7.
