@@ -45,11 +45,24 @@ Other private IPs are test examples only (`crates/doip-client/src/main.rs` tests
 
 ## Stage 2 — Remove hardcoded target IP and implement selection priority
 
-- **Status:** in_progress
+- **Status:** done
 - **Timestamp:** 2026-12-17T19:50:24+03:00
-- **What changes:** Remove `DEFAULT_VEHICLE_IP` (`169.254.19.22`) from runtime source,
-  help and docs. Explicit CLI/`DOIP_VEHICLE_IP` overrides; otherwise use discovery
-  when available (wired in Stage 3); otherwise fail with a clear error telling how
-  to set `DOIP_VEHICLE_IP`. Add target-selection helper and tests; update docs.
-- **Next action:** edit `main.rs`, `net.rs`, README/AGENTS; run client tests and
-  workspace tests; commit Stage 2 code.
+- **Commit:** 7dd85d2b9cb68e844e662afbb5a1e21da0f15d58
+- **Summary:** Removed `DEFAULT_VEHICLE_IP` and the hardcoded `169.254.19.22` from
+  runtime source/help/docs; added `select_vehicle_target` priority (explicit >
+  discovered > error mentioning `DOIP_VEHICLE_IP`/`--vehicle-ip`); startup and
+  session logs state the explicit target or auto-discovery; updated README/AGENTS
+  and unit tests. `cargo check --workspace` and workspace tests pass (51 client,
+  107 total).
+
+## Stage 3 — Vehicle Announcement discovery on UDP 13400
+
+- **Status:** in_progress
+- **Timestamp:** 2026-12-17T19:51:53+03:00
+- **What changes:** Bind UDP `0.0.0.0:13400` with reuse/broadcast; parse 40-byte
+  DoIP Vehicle Announcements (`0x02 0xFD`, type `0x0004`) and extract source IPv4,
+  VIN, logical address and EID/MAC; wait for an announcement when no explicit
+  target is configured, log IP+MAC, use latest source; reuse the bound socket for
+  existing UDP forwarding. Add socket2 dependency (already in lockfile).
+- **Next action:** edit `udp.rs`, `net.rs`, `Cargo.toml`; run client tests;
+  commit Stage 3.
