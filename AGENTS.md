@@ -392,6 +392,9 @@ Implemented in `crates/doip-protocol`; shared by `doip-client` and
 - Client CLI: `--relay`, `--vehicle-ip` (alias `--vehicle`), `--diag-listen`,
   `--hold`, `--mock`; matching `DOIP_RELAY`, `DOIP_VEHICLE_IP` (alias
   `DOIP_VEHICLE`), `DOIP_DIAG_LISTEN`, `DOIP_HOLD` environment variables.
+  `DOIP_CAR_BIND_IP=<local IPv4>` optionally binds the Car's outgoing vehicle
+  socket to that local address before connecting (logged as the bound address);
+  invalid values are warned about and ignored.
   `--vehicle-ip`/`DOIP_VEHICLE_IP` has no hardcoded default: when unset the Car
   discovers the vehicle from DoIP Vehicle Announcements on UDP 13400 (or fails
   with instructions to set `DOIP_VEHICLE_IP`); `--diag-listen` defaults to

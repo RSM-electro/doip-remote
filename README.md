@@ -13,8 +13,10 @@ tunnel — no VPN setup and no vendor-specific software required.
 > `--vehicle-ip`/`DOIP_VEHICLE_IP` target or a DoIP Vehicle Announcement
 > discovered on UDP 13400, the Diag listens on `127.0.0.1:13400`
 > (`--diag-listen`), and raw DoIP bytes are forwarded both ways with no idle
-> timeout. A simulated ZDS end-to-end test passed. TLS and payload encryption
-> come next.
+> timeout. `DOIP_CAR_BIND_IP=<local IPv4>` optionally pins the Car's outgoing
+> vehicle socket to a local adapter address; vehicle dial failures log OS error
+> details, local source IP and failure classification. A simulated ZDS
+> end-to-end test passed. TLS and payload encryption come next.
 > See [AGENTS.md](AGENTS.md) for the full project context and next steps.
 
 ## Highlights

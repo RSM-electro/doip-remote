@@ -19,7 +19,7 @@
 
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Duration,
 };
 
@@ -32,7 +32,7 @@ use tokio::{
     io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
     net::{
         tcp::{OwnedReadHalf, OwnedWriteHalf},
-        TcpListener, TcpStream, UdpSocket,
+        TcpListener, TcpSocket, TcpStream, UdpSocket,
     },
     sync::mpsc::{self, UnboundedSender},
     task::{JoinError, JoinSet},
@@ -115,11 +115,11 @@ impl NetworkService {
     /// With `hold`, the paired relay socket is kept open instead of dialing the
     /// vehicle. This is a connectivity test mode: it needs no vehicle and no
     /// local proxy.
-    pub fn start_car(&mut self, session: SessionCode, hold: bool) {
+    pub fn start_car(&mut self, session: SessionCode, hold: bool, bind_ip: Option<Ipv4Addr>) {
         let cancel = self.cancel.clone();
         let events = self.events.clone();
         self.tasks.spawn(async move {
-            run_car(session, hold, cancel, events).await;
+            run_car(session, hold, bind_ip, cancel, events).await;
         });
     }
 
@@ -238,10 +238,11 @@ async fn connect_relay(
 async fn run_car(
     session: SessionCode,
     hold: bool,
+    bind_ip: Option<Ipv4Addr>,
     cancel: CancellationToken,
     events: UnboundedSender<NetEvent>,
 ) {
-    let result = car_session(&session, hold, &cancel, &events).await;
+    let result = car_session(&session, hold, bind_ip, &cancel, &events).await;
 
     if let Err(error) = result {
         warn!("Car session failed: {error}");
@@ -253,6 +254,7 @@ async fn run_car(
 async fn car_session(
     session: &SessionCode,
     hold: bool,
+    bind_ip: Option<Ipv4Addr>,
     cancel: &CancellationToken,
     events: &UnboundedSender<NetEvent>,
 ) -> io::Result<()> {
@@ -323,7 +325,7 @@ async fn car_session(
         source = target.source.as_str(),
         "Selected vehicle target."
     );
-    let vehicle_stream = dial_vehicle(&vehicle, &target.host, session.doip_port).await?;
+    let vehicle_stream = dial_vehicle(&vehicle, &target.host, session.doip_port, bind_ip).await?;
     let _ = vehicle_stream.set_nodelay(true);
 
     if framed {
@@ -999,8 +1001,19 @@ fn classify_dial_error(error: &io::Error) -> DialFailureClass {
 ///
 /// A connected UDP socket performs route selection without sending packets, so
 /// this works even when the TCP dial failed before a socket existed.
-async fn probe_local_source_ip(host: &str, port: u16) -> Option<IpAddr> {
-    let target = tokio::net::lookup_host((host, port)).await.ok()?.next()?;
+async fn probe_local_source_ip(host: &str, port: u16, bind_ip: Option<Ipv4Addr>) -> Option<IpAddr> {
+    let target = if let Some(bind_ip) = bind_ip {
+        let mut addresses = tokio::net::lookup_host((host, port)).await.ok()?;
+        let target = addresses.find(SocketAddr::is_ipv4)?;
+        let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(bind_ip), 0))
+            .await
+            .ok()?;
+        socket.connect(target).await.ok()?;
+        return socket.local_addr().ok().map(|address| address.ip());
+    } else {
+        tokio::net::lookup_host((host, port)).await.ok()?.next()?
+    };
+
     let bind = if target.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -1011,11 +1024,58 @@ async fn probe_local_source_ip(host: &str, port: u16) -> Option<IpAddr> {
     socket.local_addr().ok().map(|address| address.ip())
 }
 
+/// Connects the TCP socket to the vehicle, optionally from a fixed local IPv4.
+async fn connect_vehicle_tcp(
+    vehicle: &str,
+    host: &str,
+    port: u16,
+    bind_ip: Option<Ipv4Addr>,
+) -> io::Result<TcpStream> {
+    let Some(bind_ip) = bind_ip else {
+        return TcpStream::connect(vehicle).await;
+    };
+
+    let target = tokio::net::lookup_host((host, port))
+        .await?
+        .find(SocketAddr::is_ipv4)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("no IPv4 address found for vehicle {vehicle}"),
+            )
+        })?;
+    let socket = TcpSocket::new_v4()?;
+    let bind_address = SocketAddr::new(IpAddr::V4(bind_ip), 0);
+    socket.bind(bind_address).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not bind outgoing vehicle socket to {bind_address}: {error}"),
+        )
+    })?;
+    let bound = socket.local_addr()?;
+    info!(
+        vehicle = %vehicle,
+        target = %target,
+        bound_addr = %bound,
+        "Bound outgoing vehicle socket to local address {bound}."
+    );
+    socket.connect(target).await
+}
+
 /// Dial the vehicle with diagnostics on both success and failure.
-async fn dial_vehicle(vehicle: &str, host: &str, port: u16) -> io::Result<TcpStream> {
+async fn dial_vehicle(
+    vehicle: &str,
+    host: &str,
+    port: u16,
+    bind_ip: Option<Ipv4Addr>,
+) -> io::Result<TcpStream> {
     info!("Dialing vehicle {vehicle}...");
 
-    let result = timeout(VEHICLE_CONNECT_TIMEOUT, TcpStream::connect(vehicle)).await;
+    let result = timeout(
+        VEHICLE_CONNECT_TIMEOUT,
+        connect_vehicle_tcp(vehicle, host, port, bind_ip),
+    )
+    .await;
 
     let error = match result {
         Ok(Ok(stream)) => {
@@ -1043,7 +1103,7 @@ async fn dial_vehicle(vehicle: &str, host: &str, port: u16) -> io::Result<TcpStr
 
     let classification = classify_dial_error(&error);
     let last_os_error = io::Error::last_os_error();
-    let local_source_ip = probe_local_source_ip(host, port).await;
+    let local_source_ip = probe_local_source_ip(host, port, bind_ip).await;
 
     warn!(
         vehicle = %vehicle,
@@ -1463,7 +1523,7 @@ mod tests {
         let (car_tx, mut car_rx) = mpsc::unbounded_channel();
         let (diag_tx, mut diag_rx) = mpsc::unbounded_channel();
 
-        let car_task = tokio::spawn(run_car(car, true, cancel.clone(), car_tx));
+        let car_task = tokio::spawn(run_car(car, true, None, cancel.clone(), car_tx));
         let diag_task = tokio::spawn(run_diag(
             diag,
             "127.0.0.1:0".parse().expect("listen address"),
@@ -1539,7 +1599,7 @@ mod tests {
             diag_tx,
         ));
         let car_cancel = cancel.clone();
-        let car_task = tokio::spawn(run_car(car_session, false, car_cancel, car_tx));
+        let car_task = tokio::spawn(run_car(car_session, false, None, car_cancel, car_tx));
 
         let mut tester = TcpStream::connect(local_address)
             .await

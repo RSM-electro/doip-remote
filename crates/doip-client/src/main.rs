@@ -15,7 +15,7 @@ mod ui;
 use std::{
     collections::VecDeque,
     env, io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     process::ExitCode,
     sync::{Arc, Mutex},
     time::Duration,
@@ -57,6 +57,8 @@ Options:
 struct ClientConfig {
     relay: String,
     vehicle_ip: Option<String>,
+    /// Optional local IPv4 address to bind the outgoing vehicle socket to.
+    car_bind_ip: Option<Ipv4Addr>,
     diag_listen: Option<SocketAddr>,
     mock: bool,
     /// Pair with the relay and keep the socket open without a vehicle or local
@@ -69,6 +71,7 @@ impl Default for ClientConfig {
         Self {
             relay: DEFAULT_RELAY_SERVER.to_owned(),
             vehicle_ip: None,
+            car_bind_ip: None,
             diag_listen: None,
             mock: false,
             hold: false,
@@ -86,6 +89,12 @@ impl ClientConfig {
         }
         if let Ok(vehicle) = env::var("DOIP_VEHICLE_IP").or_else(|_| env::var("DOIP_VEHICLE")) {
             config.vehicle_ip = Some(vehicle);
+        }
+        if let Ok(bind_ip) = env::var("DOIP_CAR_BIND_IP") {
+            match parse_bind_ip(&bind_ip) {
+                Ok(address) => config.car_bind_ip = Some(address),
+                Err(error) => warn!("Ignoring DOIP_CAR_BIND_IP={bind_ip}: {error}"),
+            }
         }
         if let Ok(listen) = env::var("DOIP_DIAG_LISTEN") {
             match parse_socket_addr(&listen) {
@@ -148,6 +157,14 @@ fn parse_host_port_or_default(value: &str, default_port: u16) -> Option<(String,
     }
 
     Some((host.to_owned(), port.parse().ok()?))
+}
+
+/// Parses the optional local IPv4 address for the outgoing vehicle socket.
+fn parse_bind_ip(value: &str) -> Result<Ipv4Addr, String> {
+    let value = value.trim();
+    value
+        .parse::<Ipv4Addr>()
+        .map_err(|_| format!("expected a local IPv4 address, got `{value}`"))
 }
 
 /// Parses an `IP` or `IP:PORT` listener address; a missing port is `13400`.
@@ -398,6 +415,9 @@ fn log_startup_status(app: &App, drivers_ok: bool, config: &ClientConfig) {
             info!("Car vehicle target: auto-discovery via UDP 13400 (DOIP_VEHICLE_IP not set)")
         }
         Err(error) => warn!("Car vehicle target: invalid configuration: {error}"),
+    }
+    if let Some(bind_ip) = config.car_bind_ip {
+        info!("Car outgoing bind IP: {bind_ip} (DOIP_CAR_BIND_IP)");
     }
     info!("Diag listener: {}", config.diag_listen_addr());
     if config.hold {
@@ -816,7 +836,7 @@ fn begin_car(app: &mut App, network: &mut NetworkService, config: &ClientConfig)
 
     app.begin_session();
     app.set_session_code(code);
-    network.start_car(session, config.hold);
+    network.start_car(session, config.hold, config.car_bind_ip);
 }
 
 /// Rejects a second session while one is already starting or running.
@@ -1016,6 +1036,7 @@ mod config_tests {
 
         assert_eq!(config.relay, DEFAULT_RELAY_SERVER);
         assert_eq!(config.vehicle_ip, None);
+        assert_eq!(config.car_bind_ip, None);
         assert_eq!(config.diag_listen, None);
         assert!(!config.mock);
         assert!(!config.hold);
@@ -1158,5 +1179,18 @@ mod config_tests {
             Ok(SocketAddr::from(([127, 0, 0, 1], 13401)))
         );
         assert!(parse_socket_addr("localhost").is_err());
+    }
+
+    #[test]
+    fn car_bind_ip_parses_only_ipv4_literals() {
+        assert_eq!(
+            parse_bind_ip(" 192.0.2.60 "),
+            Ok(Ipv4Addr::new(192, 0, 2, 60))
+        );
+        assert_eq!(parse_bind_ip("0.0.0.0"), Ok(Ipv4Addr::UNSPECIFIED));
+        assert!(parse_bind_ip("").is_err());
+        assert!(parse_bind_ip("localhost").is_err());
+        assert!(parse_bind_ip("192.0.2.60:13400").is_err());
+        assert!(parse_bind_ip("2001:db8::1").is_err());
     }
 }
