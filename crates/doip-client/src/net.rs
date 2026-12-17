@@ -318,28 +318,7 @@ async fn car_session(
         source = target.source.as_str(),
         "Selected vehicle target."
     );
-    info!("Dialing vehicle {vehicle}...");
-    let vehicle_stream = match timeout(
-        VEHICLE_CONNECT_TIMEOUT,
-        TcpStream::connect(vehicle.as_str()),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            return Err(io::Error::new(
-                error.kind(),
-                format!("could not connect to the vehicle at {vehicle}: {error}"),
-            ));
-        }
-        Err(_) => {
-            return Err(timeout_error(
-                "connecting to the vehicle",
-                VEHICLE_CONNECT_TIMEOUT,
-            ));
-        }
-    };
-
+    let vehicle_stream = dial_vehicle(&vehicle, &target.host, session.doip_port).await?;
     let _ = vehicle_stream.set_nodelay(true);
 
     if framed {
@@ -960,6 +939,127 @@ fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
+/// How a failed vehicle dial is classified for logs and the close reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialFailureClass {
+    ConnectTimeout,
+    ConnectionRefused,
+    NetworkUnreachable,
+    HostUnreachable,
+    Other,
+}
+
+impl DialFailureClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ConnectTimeout => "connect_timeout",
+            Self::ConnectionRefused => "connection_refused",
+            Self::NetworkUnreachable => "network_unreachable",
+            Self::HostUnreachable => "host_unreachable",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Maps an OS error kind and raw errno/WSA code to a dial failure class.
+fn classify_dial_failure(kind: io::ErrorKind, raw_os_error: Option<i32>) -> DialFailureClass {
+    if let Some(code) = raw_os_error {
+        match code {
+            // Linux ETIMEDOUT / Windows WSAETIMEDOUT.
+            110 | 10060 => return DialFailureClass::ConnectTimeout,
+            // Linux ECONNREFUSED / Windows WSAECONNREFUSED.
+            111 | 10061 => return DialFailureClass::ConnectionRefused,
+            // Linux ENETUNREACH / Windows WSAENETUNREACH.
+            101 | 10051 => return DialFailureClass::NetworkUnreachable,
+            // Linux EHOSTUNREACH / Windows WSAEHOSTDOWN, WSAEHOSTUNREACH.
+            113 | 10064 | 10065 => return DialFailureClass::HostUnreachable,
+            _ => {}
+        }
+    }
+
+    match kind {
+        io::ErrorKind::TimedOut => DialFailureClass::ConnectTimeout,
+        io::ErrorKind::ConnectionRefused => DialFailureClass::ConnectionRefused,
+        io::ErrorKind::NetworkUnreachable => DialFailureClass::NetworkUnreachable,
+        io::ErrorKind::HostUnreachable => DialFailureClass::HostUnreachable,
+        _ => DialFailureClass::Other,
+    }
+}
+
+fn classify_dial_error(error: &io::Error) -> DialFailureClass {
+    classify_dial_failure(error.kind(), error.raw_os_error())
+}
+
+/// Best-effort local source IP the OS would use to reach `host:port`.
+///
+/// A connected UDP socket performs route selection without sending packets, so
+/// this works even when the TCP dial failed before a socket existed.
+async fn probe_local_source_ip(host: &str, port: u16) -> Option<IpAddr> {
+    let target = tokio::net::lookup_host((host, port)).await.ok()?.next()?;
+    let bind = if target.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(bind).await.ok()?;
+    socket.connect(target).await.ok()?;
+    socket.local_addr().ok().map(|address| address.ip())
+}
+
+/// Dial the vehicle with diagnostics on both success and failure.
+async fn dial_vehicle(vehicle: &str, host: &str, port: u16) -> io::Result<TcpStream> {
+    info!("Dialing vehicle {vehicle}...");
+
+    let result = timeout(VEHICLE_CONNECT_TIMEOUT, TcpStream::connect(vehicle)).await;
+
+    let error = match result {
+        Ok(Ok(stream)) => {
+            match stream.local_addr() {
+                Ok(local) => info!(
+                    vehicle = %vehicle,
+                    local_addr = %local,
+                    local_ip = %local.ip(),
+                    "Connected to vehicle."
+                ),
+                Err(error) => info!(
+                    vehicle = %vehicle,
+                    %error,
+                    "Connected to vehicle (local_addr unavailable)."
+                ),
+            }
+            return Ok(stream);
+        }
+        Ok(Err(error)) => io::Error::new(
+            error.kind(),
+            format!("could not connect to the vehicle at {vehicle}: {error}"),
+        ),
+        Err(_) => timeout_error("connecting to the vehicle", VEHICLE_CONNECT_TIMEOUT),
+    };
+
+    let classification = classify_dial_error(&error);
+    let last_os_error = io::Error::last_os_error();
+    let local_source_ip = probe_local_source_ip(host, port).await;
+
+    warn!(
+        vehicle = %vehicle,
+        error_kind = ?error.kind(),
+        raw_os_error = ?error.raw_os_error(),
+        last_os_error = %last_os_error,
+        last_os_error_raw = ?last_os_error.raw_os_error(),
+        local_source_ip = ?local_source_ip,
+        classification = %classification.as_str(),
+        "Vehicle dial failed: {classification:?}."
+    );
+
+    Err(io::Error::new(
+        error.kind(),
+        format!(
+            "vehicle unreachable at {vehicle} ({}): {error}",
+            classification.as_str()
+        ),
+    ))
+}
+
 fn timeout_error(action: &str, duration: Duration) -> io::Error {
     io::Error::new(
         io::ErrorKind::TimedOut,
@@ -1024,6 +1124,68 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("DOIP_VEHICLE_IP"));
         assert!(error.to_string().contains("--vehicle-ip"));
+    }
+
+    #[test]
+    fn dial_failure_classification_maps_kinds_and_os_codes() {
+        use io::ErrorKind;
+
+        assert_eq!(
+            classify_dial_failure(ErrorKind::TimedOut, None),
+            DialFailureClass::ConnectTimeout
+        );
+        assert_eq!(
+            classify_dial_failure(ErrorKind::ConnectionRefused, None),
+            DialFailureClass::ConnectionRefused
+        );
+        assert_eq!(
+            classify_dial_failure(ErrorKind::NetworkUnreachable, None),
+            DialFailureClass::NetworkUnreachable
+        );
+        assert_eq!(
+            classify_dial_failure(ErrorKind::HostUnreachable, None),
+            DialFailureClass::HostUnreachable
+        );
+        assert_eq!(
+            classify_dial_failure(ErrorKind::Other, Some(10060)),
+            DialFailureClass::ConnectTimeout
+        );
+        assert_eq!(
+            classify_dial_failure(ErrorKind::Other, Some(10061)),
+            DialFailureClass::ConnectionRefused
+        );
+        assert_eq!(
+            classify_dial_failure(ErrorKind::Other, Some(10051)),
+            DialFailureClass::NetworkUnreachable
+        );
+        assert_eq!(
+            classify_dial_failure(ErrorKind::Other, Some(10065)),
+            DialFailureClass::HostUnreachable
+        );
+        assert_eq!(
+            classify_dial_failure(ErrorKind::Other, Some(10060)),
+            DialFailureClass::ConnectTimeout
+        );
+        assert_eq!(
+            classify_dial_failure(ErrorKind::Other, Some(111)),
+            DialFailureClass::ConnectionRefused
+        );
+        assert_eq!(
+            classify_dial_failure(ErrorKind::Other, Some(101)),
+            DialFailureClass::NetworkUnreachable
+        );
+        assert_eq!(
+            classify_dial_failure(ErrorKind::Other, Some(113)),
+            DialFailureClass::HostUnreachable
+        );
+        assert_eq!(
+            classify_dial_failure(ErrorKind::Other, None),
+            DialFailureClass::Other
+        );
+        assert_eq!(
+            classify_dial_failure(ErrorKind::ConnectionReset, Some(9999)),
+            DialFailureClass::Other
+        );
     }
 
     #[tokio::test]
