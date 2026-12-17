@@ -112,12 +112,16 @@ Other private IPs are test examples only (`crates/doip-client/src/main.rs` tests
 
 ## Stage 8 — Unit tests for diagnostics, discovery, selection and close reason
 
-- **Status:** in_progress
+- **Status:** done
 - **Timestamp:** 2026-12-17T19:58:26+03:00
-- **What changes:** Add/confirm focused unit tests: error classification mapping,
-  `DOIP_CAR_BIND_IP` parsing, 40-byte Vehicle Announcement parsing with known
-  source IP, target-IP selection priority, close-reason JSON
-  serialization/deserialization and tunnel round-trip; add Car close-reason
-  mapping test; update AGENTS current status and final test counts.
-- **Next action:** add protocol close-reason tests and net mapping test; run full
-  workspace check/test/clippy/fmt; commit Stage 8; mark checkpoint done with hash.
+- **Commit:** 8eb25aebf99605fe60706395b4f7c40bcbf3d8fa
+- **Summary:** Added 5 protocol tests (compact JSON serialize, deserialize, kind
+  `0x03` tunnel round-trip, JSON payload framing, invalid JSON rejection) and 2
+  Car close-reason tests (configuration/unreachable mapping, end-to-end
+  `run_car` sends a `vehicle_not_configured` frame). Confirmed existing coverage
+  for dial-failure classification, `DOIP_CAR_BIND_IP` parsing, 40-byte Vehicle
+  Announcement parsing, target selection priority and timeout phases. Updated
+  AGENTS current status/test counts. `cargo check --workspace --all-targets`,
+  `cargo test --workspace` (119 tests: 58 client, 17 core, 24 protocol, 1 + 4
+  server unit, 14 relay, 1 doctest), clippy (`-D warnings`) and fmt are clean.
+- **Next action:** none — all 8 stages complete; review and push manually.
