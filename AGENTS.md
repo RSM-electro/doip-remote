@@ -356,7 +356,7 @@ Implemented in `crates/doip-protocol`; shared by `doip-client` and
 - Handshake only: `u32` big-endian length + compact JSON. Maximum frame 16 KiB.
   The body is read only after the length check, so oversized frames are rejected
   without allocation.
-- Client: `{"type":"hello","v":1,"session":"…","token":"…","role":"car|diag","client":"…","caps":["tunnel_frames_v1"]}`.
+- Client: `{"type":"hello","v":1,"session":"…","token":"…","role":"car|diag","client":"…","caps":["tunnel_frames_v1","close_reason_v1"]}`.
   `session` is required (≤128 bytes), `token` required (≤256 bytes), `client`
   optional (≤64 bytes), `caps` optional (≤8 names of ≤32 bytes). Version must be
   `1`; missing fields keep old clients compatible.
@@ -367,8 +367,12 @@ Implemented in `crates/doip-protocol`; shared by `doip-client` and
   by the other peer.
 - After `paired`, the connection carries raw bytes unless **both** peers
   advertised `tunnel_frames_v1`; in that case both use `TunnelMessage` frames:
-  `u8 kind` (`0x01` data, `0x02` UDP broadcast) + `u32` big-endian payload length
-  + payload (1..=1 MiB). The relay remains transparent either way.
+  `u8 kind` (`0x01` data, `0x02` UDP broadcast, `0x03` structured close reason)
+  + `u32` big-endian payload length + payload (1..=1 MiB). A `0x03` payload is
+  JSON `{"reason":"vehicle_unreachable","detail":"..."}`; the Car only sends it
+  when the Diag also advertised `close_reason_v1`, and the Diag logs the reason
+  instead of a bare EOF. Kind-1/kind-2 framing and relay transparency are
+  unchanged.
 - Tests: 19 unit tests in `doip-protocol` cover handshake round-trips, JSON
   shape, role serialization, validation, legacy compatibility, tunnel framing,
   clean EOF, unknown/oversized/empty frames.
@@ -384,10 +388,14 @@ Implemented in `crates/doip-protocol`; shared by `doip-client` and
 - 14 integration tests in `doip-server/tests/relay.rs` use real loopback TCP and
   cover forwarding, 1 MiB payloads, isolation, errors, shutdown and capability
   relay/legacy fallback.
-- Client rules (`crates/doip-client/src/net.rs`): connect timeout 10 s, pairing
-  wait 330 s (server expires at 300 s), vehicle dial timeout 10 s, local listener
-  binds before pairing. The Car dials the vehicle after `Paired`; the Diag serves
-  one local connection per session. Status events: `Connecting` → `Connected` →
+- Client rules (`crates/doip-client/src/net.rs`): relay handshake timeout 10 s,
+  pairing wait 330 s (server expires at 300 s), vehicle discovery/connect timeout
+  10 s; timeout logs name the phase. Local listener binds before pairing. Without
+  an explicit target the Car parses 40-byte DoIP Vehicle Announcements on UDP
+  13400 and uses the latest source IPv4; dial failures log `ErrorKind`,
+  `last_os_error()`, local source IP and timeout/refused/unreachable
+  classification. The Car dials the vehicle after `Paired`; the Diag serves one
+  local connection per session. Status events: `Connecting` → `Connected` →
   `Disconnected`; task completion sends `NetEvent::Finished`.
 - Client CLI: `--relay`, `--vehicle-ip` (alias `--vehicle`), `--diag-listen`,
   `--hold`, `--mock`; matching `DOIP_RELAY`, `DOIP_VEHICLE_IP` (alias

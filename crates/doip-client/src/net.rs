@@ -26,7 +26,8 @@ use std::{
 use doip_core::{Role, SessionCode};
 use doip_protocol::{
     has_cap, read_message, read_tunnel_message, write_message, write_tunnel_message, ClientMessage,
-    Hello, ServerMessage, TunnelMessage, CAP_TUNNEL_FRAMES, PROTOCOL_VERSION,
+    CloseReason, Hello, ServerMessage, TunnelMessage, CAP_CLOSE_REASON, CAP_TUNNEL_FRAMES,
+    PROTOCOL_VERSION,
 };
 use tokio::{
     io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
@@ -191,7 +192,7 @@ async fn connect_relay(
         token: session.token.clone(),
         role,
         client: Some(CLIENT_NAME.to_owned()),
-        caps: vec![CAP_TUNNEL_FRAMES.to_owned()],
+        caps: vec![CAP_TUNNEL_FRAMES.to_owned(), CAP_CLOSE_REASON.to_owned()],
     });
 
     timeout(CONTROL_WRITE_TIMEOUT, write_message(&mut stream, &hello))
@@ -258,7 +259,7 @@ async fn car_session(
     cancel: &CancellationToken,
     events: &UnboundedSender<NetEvent>,
 ) -> io::Result<()> {
-    let (relay, peer_caps) = tokio::select! {
+    let (mut relay, peer_caps) = tokio::select! {
         () = cancel.cancelled() => return Err(cancelled_error()),
         result = connect_relay(session, Role::Car, events) => result?,
     };
@@ -273,6 +274,33 @@ async fn car_session(
     }
 
     let framed = has_cap(&peer_caps, CAP_TUNNEL_FRAMES);
+    let (vehicle, vehicle_stream, capture_socket) =
+        match car_connect_vehicle(session, bind_ip, cancel).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                report_car_failure(&mut relay, &peer_caps, &error).await;
+                return Err(error);
+            }
+        };
+    let _ = vehicle_stream.set_nodelay(true);
+
+    if framed {
+        info!("[OK] Framed tunnel established: vehicle {vehicle} <-> relay.");
+        car_framed(relay, vehicle_stream, capture_socket, cancel).await
+    } else {
+        info!("[OK] Tunnel established: vehicle {vehicle} <-> relay.");
+        let mut vehicle_stream = vehicle_stream;
+        bridge(&mut relay, &mut vehicle_stream, "vehicle", cancel).await;
+        Ok(())
+    }
+}
+
+/// Resolves the vehicle target (explicit or discovered) and dials it.
+async fn car_connect_vehicle(
+    session: &SessionCode,
+    bind_ip: Option<Ipv4Addr>,
+    cancel: &CancellationToken,
+) -> io::Result<(String, TcpStream, Option<UdpSocket>)> {
     let explicit = non_empty(session.vehicle_ip.as_deref());
     let mut capture_socket = None;
     let mut discovered_ip = None;
@@ -326,17 +354,41 @@ async fn car_session(
         "Selected vehicle target."
     );
     let vehicle_stream = dial_vehicle(&vehicle, &target.host, session.doip_port, bind_ip).await?;
-    let _ = vehicle_stream.set_nodelay(true);
 
-    if framed {
-        info!("[OK] Framed tunnel established: vehicle {vehicle} <-> relay.");
-        car_framed(relay, vehicle_stream, capture_socket, cancel).await
+    Ok((vehicle, vehicle_stream, capture_socket))
+}
+
+/// Maps a Car failure to the structured close reason sent to the Diag.
+fn car_close_reason(error: &io::Error) -> CloseReason {
+    let reason = match error.kind() {
+        io::ErrorKind::InvalidInput => "vehicle_not_configured",
+        _ => "vehicle_unreachable",
+    };
+    CloseReason::new(reason, error.to_string())
+}
+
+/// Sends a structured close reason to the Diag when the peer supports it.
+async fn report_car_failure(relay: &mut TcpStream, peer_caps: &[String], error: &io::Error) {
+    if error.kind() == io::ErrorKind::Interrupted {
+        return;
+    }
+
+    if !has_cap(peer_caps, CAP_TUNNEL_FRAMES) || !has_cap(peer_caps, CAP_CLOSE_REASON) {
+        info!("Peer does not support structured close reasons; closing the relay tunnel.");
+        return;
+    }
+
+    let close = car_close_reason(error);
+    info!(
+        reason = %close.reason,
+        detail = %close.detail,
+        "Reporting close reason to Diag."
+    );
+    let message = TunnelMessage::CloseReason { close };
+    if let Err(send_error) = write_tunnel_message(relay, &message).await {
+        warn!(%send_error, "Could not send the close reason to Diag.");
     } else {
-        info!("[OK] Tunnel established: vehicle {vehicle} <-> relay.");
-        let mut relay = relay;
-        let mut vehicle_stream = vehicle_stream;
-        bridge(&mut relay, &mut vehicle_stream, "vehicle", cancel).await;
-        Ok(())
+        let _ = relay.shutdown().await;
     }
 }
 
@@ -528,6 +580,13 @@ async fn car_relay_reader(mut relay: OwnedReadHalf, mut vehicle: OwnedWriteHalf)
             }
             TunnelMessage::UdpBroadcast { .. } => {
                 warn!("Ignoring a UDP broadcast frame received by the Car side.");
+            }
+            TunnelMessage::CloseReason { close } => {
+                warn!(
+                    reason = %close.reason,
+                    detail = %close.detail,
+                    "Ignoring a close reason frame received by the Car side."
+                );
             }
         }
     }
@@ -783,6 +842,16 @@ async fn diag_relay_reader(
             }
             TunnelMessage::UdpBroadcast { payload } => {
                 replay_announcement(replay.as_ref(), &payload).await;
+            }
+            TunnelMessage::CloseReason { close } => {
+                warn!(
+                    reason = %close.reason,
+                    detail = %close.detail,
+                    "Relay tunnel closed by Car: reason={} detail={}.",
+                    close.reason,
+                    close.detail
+                );
+                return Ok(());
             }
         }
     }

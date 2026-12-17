@@ -76,6 +76,13 @@ pub const MAX_CAP_LEN: usize = 32;
 /// capabilities in [`ServerMessage::Paired::peer_caps`].
 pub const CAP_TUNNEL_FRAMES: &str = "tunnel_frames_v1";
 
+/// Capability: the peer understands [`TunnelMessage::CloseReason`] frames.
+///
+/// Advertised alongside [`CAP_TUNNEL_FRAMES`]. The Car only sends a close
+/// reason when the other peer advertised it, so older peers keep their original
+/// behavior and never see an unknown frame kind.
+pub const CAP_CLOSE_REASON: &str = "close_reason_v1";
+
 /// Largest payload accepted in one [`TunnelMessage`].
 pub const MAX_TUNNEL_PAYLOAD: usize = 1024 * 1024;
 
@@ -84,6 +91,32 @@ pub const TUNNEL_KIND_DATA: u8 = 0x01;
 
 /// [`TunnelMessage`] kind carrying a captured UDP DoIP announcement.
 pub const TUNNEL_KIND_UDP_BROADCAST: u8 = 0x02;
+
+/// [`TunnelMessage`] kind carrying a JSON [`CloseReason`].
+pub const TUNNEL_KIND_CLOSE_REASON: u8 = 0x03;
+
+/// Structured reason reported by the Car when the tunnel closes early.
+///
+/// Serialized as compact JSON, for example
+/// `{"reason":"vehicle_unreachable","detail":"..."}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseReason {
+    /// Short machine-readable reason, e.g. `vehicle_unreachable`.
+    pub reason: String,
+    /// Human-readable detail for diagnostic logs.
+    pub detail: String,
+}
+
+impl CloseReason {
+    /// Builds a close reason from a short code and a detail message.
+    #[must_use]
+    pub fn new(reason: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            detail: detail.into(),
+        }
+    }
+}
 
 /// First message sent by a client that wants to join a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,6 +379,11 @@ pub enum TunnelMessage {
         /// Raw UDP payload; the transport addresses are implied.
         payload: Vec<u8>,
     },
+    /// Structured close reason sent by the Car before closing the tunnel.
+    CloseReason {
+        /// Reason and detail serialized as JSON in the frame payload.
+        close: CloseReason,
+    },
 }
 
 impl TunnelMessage {
@@ -355,14 +393,7 @@ impl TunnelMessage {
         match self {
             Self::Data { .. } => TUNNEL_KIND_DATA,
             Self::UdpBroadcast { .. } => TUNNEL_KIND_UDP_BROADCAST,
-        }
-    }
-
-    /// Returns the payload bytes.
-    #[must_use]
-    pub fn payload(&self) -> &[u8] {
-        match self {
-            Self::Data { payload } | Self::UdpBroadcast { payload } => payload,
+            Self::CloseReason { .. } => TUNNEL_KIND_CLOSE_REASON,
         }
     }
 }
@@ -390,6 +421,9 @@ pub enum TunnelError {
     /// The payload was empty.
     #[error("tunnel payload is empty")]
     Empty,
+    /// A close-reason payload was not valid JSON.
+    #[error("invalid close reason JSON: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
 impl From<TunnelError> for std::io::Error {
@@ -438,6 +472,9 @@ where
     let message = match kind[0] {
         TUNNEL_KIND_DATA => TunnelMessage::Data { payload },
         TUNNEL_KIND_UDP_BROADCAST => TunnelMessage::UdpBroadcast { payload },
+        TUNNEL_KIND_CLOSE_REASON => TunnelMessage::CloseReason {
+            close: serde_json::from_slice(&payload)?,
+        },
         kind => return Err(TunnelError::UnknownKind { kind }),
     };
 
@@ -452,7 +489,14 @@ pub async fn write_tunnel_message<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    let payload = message.payload();
+    let encoded;
+    let payload: &[u8] = match message {
+        TunnelMessage::Data { payload } | TunnelMessage::UdpBroadcast { payload } => payload,
+        TunnelMessage::CloseReason { close } => {
+            encoded = serde_json::to_vec(close)?;
+            &encoded
+        }
+    };
 
     if payload.is_empty() {
         return Err(TunnelError::Empty);
@@ -628,6 +672,9 @@ mod tests {
             },
             TunnelMessage::UdpBroadcast {
                 payload: vec![0x02, 0xfd, 0x00, 0x04],
+            },
+            TunnelMessage::CloseReason {
+                close: CloseReason::new("vehicle_unreachable", "dial timed out"),
             },
         ] {
             write_tunnel_message(&mut sender, &message).await.unwrap();
