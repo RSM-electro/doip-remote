@@ -266,13 +266,14 @@ async fn car_session(
     }
 
     let framed = has_cap(&peer_caps, CAP_TUNNEL_FRAMES);
-    let vehicle = vehicle_address(session).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "session code has no vehicle IP; pass --vehicle <IP[:PORT]>",
-        )
-    })?;
+    let target = select_vehicle_target(session.vehicle_ip.as_deref(), None)?;
+    let vehicle = format_host_port(&target.host, session.doip_port);
 
+    info!(
+        vehicle = %vehicle,
+        source = target.source.as_str(),
+        "Selected vehicle target."
+    );
     info!("Dialing vehicle {vehicle}...");
     let vehicle_stream = match timeout(
         VEHICLE_CONNECT_TIMEOUT,
@@ -767,14 +768,59 @@ async fn hold_open(mut relay: TcpStream, cancel: &CancellationToken) -> io::Resu
     Ok(())
 }
 
-/// Builds the vehicle socket address from the session code.
-fn vehicle_address(session: &SessionCode) -> Option<String> {
-    let host = session.vehicle_ip.as_deref()?.trim();
-    if host.is_empty() {
-        return None;
+/// Where the Car got its vehicle target from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VehicleTargetSource {
+    /// Explicit `--vehicle-ip` / `DOIP_VEHICLE_IP` / session-code value.
+    Explicit,
+    /// DoIP Vehicle Announcement captured on UDP 13400.
+    Discovered,
+}
+
+impl VehicleTargetSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Discovered => "discovery",
+        }
+    }
+}
+
+/// Resolved vehicle host chosen for the Car dial-out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VehicleTarget {
+    host: String,
+    source: VehicleTargetSource,
+}
+
+/// Applies target priority: explicit configuration, then discovery, then error.
+fn select_vehicle_target(
+    explicit: Option<&str>,
+    discovered: Option<&str>,
+) -> Result<VehicleTarget, io::Error> {
+    if let Some(host) = non_empty(explicit) {
+        return Ok(VehicleTarget {
+            host: host.to_owned(),
+            source: VehicleTargetSource::Explicit,
+        });
     }
 
-    Some(format_host_port(host, session.doip_port))
+    if let Some(host) = non_empty(discovered) {
+        return Ok(VehicleTarget {
+            host: host.to_owned(),
+            source: VehicleTargetSource::Discovered,
+        });
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "No vehicle IP configured. Set DOIP_VEHICLE_IP=<vehicle-ip> \
+         (or pass --vehicle-ip <IP[:PORT]>) and retry.",
+    ))
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
 }
 
 /// Formats `host:port`, bracketing IPv6 literals.
@@ -825,6 +871,31 @@ mod tests {
             events.push(event);
         }
         events
+    }
+
+    #[test]
+    fn explicit_vehicle_target_overrides_discovery() {
+        let target = select_vehicle_target(Some("192.0.2.10"), Some("192.0.2.20")).expect("target");
+
+        assert_eq!(target.host, "192.0.2.10");
+        assert_eq!(target.source, VehicleTargetSource::Explicit);
+    }
+
+    #[test]
+    fn discovered_vehicle_target_is_used_without_explicit_config() {
+        let target = select_vehicle_target(None, Some("192.0.2.20")).expect("target");
+
+        assert_eq!(target.host, "192.0.2.20");
+        assert_eq!(target.source, VehicleTargetSource::Discovered);
+    }
+
+    #[test]
+    fn missing_vehicle_target_explains_doip_vehicle_ip() {
+        let error = select_vehicle_target(None, None).expect_err("must fail");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("DOIP_VEHICLE_IP"));
+        assert!(error.to_string().contains("--vehicle-ip"));
     }
 
     #[tokio::test]

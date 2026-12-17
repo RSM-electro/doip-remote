@@ -34,12 +34,6 @@ use tracing::{error, info, warn};
 /// Deployed plaintext relay used when `--relay` is not given.
 const DEFAULT_RELAY_SERVER: &str = "176.53.237.193:13500";
 
-/// Vehicle target used when `--vehicle-ip` is not given.
-///
-/// `169.254.19.22` is the common DoIP link-local address of the vehicle's
-/// diagnostic entity.
-const DEFAULT_VEHICLE_IP: &str = "169.254.19.22";
-
 /// Command-line help.
 const HELP: &str = "\
 doip-client — remote DoIP tunnel
@@ -49,7 +43,7 @@ Usage: doip-client [OPTIONS]
 Options:
   --relay <ADDR>           Relay server address [default: 176.53.237.193:13500]
   --vehicle-ip <HOST[:PORT]>
-                           Vehicle target for Car mode [default: 169.254.19.22:13400]
+                           Vehicle target for Car mode [default: discover via UDP 13400]
   --vehicle <HOST[:PORT]>  Deprecated alias for --vehicle-ip
   --diag-listen <IP[:PORT]>
                            Local listener for Diag mode [default: 127.0.0.1:13400]
@@ -109,12 +103,18 @@ impl ClientConfig {
         config
     }
 
-    /// Vehicle host and port used by Car mode.
-    fn vehicle_target(&self) -> (String, u16) {
-        self.vehicle_ip
-            .as_deref()
-            .and_then(|value| parse_host_port_or_default(value, DEFAULT_DOIP_PORT))
-            .unwrap_or_else(|| (DEFAULT_VEHICLE_IP.to_owned(), DEFAULT_DOIP_PORT))
+    /// Explicit vehicle host and port configured by CLI or environment.
+    ///
+    /// `Ok(None)` means no explicit target was configured, so the Car falls back
+    /// to DoIP Vehicle Announcement discovery on UDP 13400.
+    fn vehicle_target(&self) -> Result<Option<(String, u16)>, String> {
+        let Some(value) = self.vehicle_ip.as_deref() else {
+            return Ok(None);
+        };
+
+        parse_host_port_or_default(value, DEFAULT_DOIP_PORT)
+            .map(Some)
+            .ok_or_else(|| format!("invalid vehicle target `{value}`; expected HOST[:PORT]"))
     }
 
     /// Local listener used by Diag mode.
@@ -389,11 +389,16 @@ fn log_startup_status(app: &App, drivers_ok: bool, config: &ClientConfig) {
         logging::log_file_path().display()
     );
     info!("Relay server: {}", config.relay);
-    let (vehicle_host, vehicle_port) = config.vehicle_target();
-    info!(
-        "Car vehicle target: {}",
-        format_target(&vehicle_host, vehicle_port)
-    );
+    match config.vehicle_target() {
+        Ok(Some((vehicle_host, vehicle_port))) => info!(
+            "Car vehicle target: {} (explicit from --vehicle-ip/DOIP_VEHICLE_IP)",
+            format_target(&vehicle_host, vehicle_port)
+        ),
+        Ok(None) => {
+            info!("Car vehicle target: auto-discovery via UDP 13400 (DOIP_VEHICLE_IP not set)")
+        }
+        Err(error) => warn!("Car vehicle target: invalid configuration: {error}"),
+    }
     info!("Diag listener: {}", config.diag_listen_addr());
     if config.hold {
         warn!(
@@ -778,19 +783,35 @@ fn begin_car(app: &mut App, network: &mut NetworkService, config: &ClientConfig)
         return;
     }
 
-    let (vehicle_host, vehicle_port) = config.vehicle_target();
-    let mut session = SessionCode::new(Role::Car, config.relay.clone(), Some(vehicle_host.clone()));
+    let target = match config.vehicle_target() {
+        Ok(target) => target,
+        Err(error) => {
+            error!("Invalid vehicle target: {error}");
+            return;
+        }
+    };
+    let (vehicle_ip, vehicle_port) = match target {
+        Some((host, port)) => (Some(host), port),
+        None => (None, DEFAULT_DOIP_PORT),
+    };
+    let mut session = SessionCode::new(Role::Car, config.relay.clone(), vehicle_ip.clone());
     session.doip_port = vehicle_port;
 
     let code = session.generate();
 
     info!("Car session created. Share this code with the diagnostician:");
     info!("{code}");
-    info!(
-        "Relay: {} | Vehicle target: {}",
-        session.server,
-        format_target(&vehicle_host, vehicle_port)
-    );
+    match &vehicle_ip {
+        Some(host) => info!(
+            "Relay: {} | Vehicle target: {} (explicit)",
+            session.server,
+            format_target(host, vehicle_port)
+        ),
+        None => info!(
+            "Relay: {} | Vehicle target: auto-discovery via UDP 13400",
+            session.server
+        ),
+    }
     info!("Waiting for the diagnostician...");
 
     app.begin_session();
@@ -988,7 +1009,7 @@ mod config_tests {
     }
 
     #[test]
-    fn defaults_target_the_deployed_relay_and_doip_link_local_vehicle() {
+    fn defaults_target_the_deployed_relay_and_discover_the_vehicle() {
         let config = parse_config(args(&[]), ClientConfig::default())
             .unwrap()
             .expect("config");
@@ -998,10 +1019,7 @@ mod config_tests {
         assert_eq!(config.diag_listen, None);
         assert!(!config.mock);
         assert!(!config.hold);
-        assert_eq!(
-            config.vehicle_target(),
-            (DEFAULT_VEHICLE_IP.to_owned(), 13400)
-        );
+        assert_eq!(config.vehicle_target(), Ok(None));
         assert_eq!(
             config.diag_listen_addr(),
             SocketAddr::from(([127, 0, 0, 1], 13400))
@@ -1034,7 +1052,10 @@ mod config_tests {
             config.diag_listen,
             Some(SocketAddr::from(([127, 0, 0, 1], 13400)))
         );
-        assert_eq!(config.vehicle_target(), ("10.0.0.5".to_owned(), 13401));
+        assert_eq!(
+            config.vehicle_target(),
+            Ok(Some(("10.0.0.5".to_owned(), 13401)))
+        );
     }
 
     #[test]
@@ -1047,7 +1068,10 @@ mod config_tests {
         .expect("config");
 
         assert_eq!(config.vehicle_ip.as_deref(), Some("192.168.1.10"));
-        assert_eq!(config.vehicle_target(), ("192.168.1.10".to_owned(), 13400));
+        assert_eq!(
+            config.vehicle_target(),
+            Ok(Some(("192.168.1.10".to_owned(), 13400)))
+        );
     }
 
     #[test]
@@ -1069,6 +1093,11 @@ mod config_tests {
         assert!(parse_config(args(&["--vehicle"]), ClientConfig::default()).is_err());
         assert!(parse_config(args(&["--vehicle-ip"]), ClientConfig::default()).is_err());
         assert!(parse_config(args(&["--vehicle-ip", " "]), ClientConfig::default()).is_err());
+        let invalid_target = ClientConfig {
+            vehicle_ip: Some("not-a-host:bad-port".to_owned()),
+            ..ClientConfig::default()
+        };
+        assert!(invalid_target.vehicle_target().is_err());
         assert!(parse_config(
             args(&["--diag-listen", "localhost"]),
             ClientConfig::default()
@@ -1099,12 +1128,12 @@ mod config_tests {
             Some(("10.1.2.3".to_owned(), 15000))
         );
         assert_eq!(
-            parse_host_port_or_default("169.254.19.22", 13400),
-            Some(("169.254.19.22".to_owned(), 13400))
+            parse_host_port_or_default("192.0.2.10", 13400),
+            Some(("192.0.2.10".to_owned(), 13400))
         );
         assert_eq!(
-            parse_host_port_or_default("169.254.19.22:13401", 13400),
-            Some(("169.254.19.22".to_owned(), 13401))
+            parse_host_port_or_default("192.0.2.10:13401", 13400),
+            Some(("192.0.2.10".to_owned(), 13401))
         );
         assert_eq!(
             parse_host_port_or_default("[::1]:13400", 13400),

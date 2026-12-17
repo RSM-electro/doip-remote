@@ -7,10 +7,11 @@ DoIP (Diagnostics over Internet Protocol, ISO 13400). A vehicle-side agent and a
 diagnostic client exchange a compact, copy-pasteable session code to establish a
 tunnel — no VPN setup and no vendor-specific software required.
 
-> **Status (2026-11-27):** The plaintext L4 proxy is ready for real ZDS testing.
+> **Status (2026-12-17):** The plaintext L4 proxy is ready for real ZDS testing.
 > The Car and Diag clients pair through `doip-server` (deployed at
-> `176.53.237.193:13500`), the Car dials the vehicle (`--vehicle-ip`, default
-> `169.254.19.22:13400`), the Diag listens on `127.0.0.1:13400`
+> `176.53.237.193:13500`), the Car dials the vehicle using an explicit
+> `--vehicle-ip`/`DOIP_VEHICLE_IP` target or a DoIP Vehicle Announcement
+> discovered on UDP 13400, the Diag listens on `127.0.0.1:13400`
 > (`--diag-listen`), and raw DoIP bytes are forwarded both ways with no idle
 > timeout. A simulated ZDS end-to-end test passed. TLS and payload encryption
 > come next.

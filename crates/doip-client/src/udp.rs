@@ -74,11 +74,9 @@ mod tests {
 
     #[test]
     fn only_port_13400_is_treated_as_a_vehicle_source() {
-        assert!(is_vehicle_announcement(
-            "169.254.114.164:13400".parse().unwrap()
-        ));
+        assert!(is_vehicle_announcement("192.0.2.10:13400".parse().unwrap()));
         assert!(!is_vehicle_announcement(
-            "169.254.114.164:50000".parse().unwrap()
+            "192.0.2.10:50000".parse().unwrap()
         ));
     }
 

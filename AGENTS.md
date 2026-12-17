@@ -184,8 +184,8 @@ and record important architecture decisions as they are made.
   (`export PATH="$HOME/.local/mingw/usr/bin:$PATH"`).
   **Plaintext L4 proxy (2026-11-27):** finalized the real proxy for ZDS testing.
   The Car pairs, immediately reports `[CONNECTED ✓]`, then dials the vehicle
-  (`--vehicle-ip`, default `169.254.19.22:13400`, `--vehicle` kept as an alias)
-  and runs `copy_bidirectional` between the vehicle and the relay. The Diag binds
+  (`--vehicle-ip`/`DOIP_VEHICLE_IP`, no built-in default; `--vehicle` kept as an
+  alias) and runs `copy_bidirectional` between the vehicle and the relay. The Diag binds
   `127.0.0.1:13400` (`--diag-listen`, a bare IP defaults to port `13400`), pairs,
   reports `[CONNECTED ✓]`, and forwards the first ZDS/local connection with
   `copy_bidirectional`. There is **no post-pair timeout**: the only bounds are
@@ -267,8 +267,8 @@ and record important architecture decisions as they are made.
   encryption; client UX hardening continues alongside.
 - **Topology:** `Car (Windows) <-> Relay Server (Linux) <-> Diag (Windows)`.
 - **Data path (implemented):** the Car connects to the relay, waits for the
-  Diag, then dials the vehicle (`--vehicle-ip`, default `169.254.19.22:13400`)
-  and forwards raw bytes with `copy_bidirectional`. The Diag connects to the
+  Diag, then dials the vehicle (`--vehicle-ip`/`DOIP_VEHICLE_IP`, otherwise
+  discovered via UDP 13400) and forwards raw bytes with `copy_bidirectional`. The Diag connects to the
   same session using a `DT1-...` code, listens on `127.0.0.1:13400`, waits for
   ZDS, and forwards that connection with `copy_bidirectional`. One relay session
   serves one DoIP TCP connection; there is no idle timeout after pairing.
@@ -340,8 +340,9 @@ Next: integrate the relay into `doip-client`; see the Current Status block.
   output work. Missing `l`/`p`/`v` use defaults. Required fields must be
   non-empty; port `0` is rejected.
 - The Car puts the relay address into `server` (`--relay`, default
-  `176.53.237.193:13500`) and the vehicle address into `vehicle_ip`/`doip_port`
-  (`--vehicle-ip`, default `169.254.19.22:13400`); the Diag parses `server` from
+  `176.53.237.193:13500`) and, when explicitly configured, the vehicle address
+  into `vehicle_ip`/`doip_port` (`--vehicle-ip`/`DOIP_VEHICLE_IP`, otherwise
+  omitted and discovered via UDP 13400); the Diag parses `server` from
   the code and ignores the vehicle fields. The `role` field records the creator
   (Car), so the Diag still claims `diag` in its own `Hello`.
 - The Diag listener defaults to `127.0.0.1:13400`; `doip_port` in the code is the
@@ -391,7 +392,9 @@ Implemented in `crates/doip-protocol`; shared by `doip-client` and
 - Client CLI: `--relay`, `--vehicle-ip` (alias `--vehicle`), `--diag-listen`,
   `--hold`, `--mock`; matching `DOIP_RELAY`, `DOIP_VEHICLE_IP` (alias
   `DOIP_VEHICLE`), `DOIP_DIAG_LISTEN`, `DOIP_HOLD` environment variables.
-  `--vehicle-ip` defaults to `169.254.19.22:13400`; `--diag-listen` defaults to
+  `--vehicle-ip`/`DOIP_VEHICLE_IP` has no hardcoded default: when unset the Car
+  discovers the vehicle from DoIP Vehicle Announcements on UDP 13400 (or fails
+  with instructions to set `DOIP_VEHICLE_IP`); `--diag-listen` defaults to
   `127.0.0.1:13400` and accepts a bare IP.
 
 ## Vehicle Ethernet discovery (2026-11-29)
@@ -586,7 +589,8 @@ Interim L4 workaround so ZDS can see the vehicle without an L2/Npcap bridge.
 Vehicle side (Car):
 
 1. Copy `doip-client.exe` to the vehicle laptop and open `cmd.exe`.
-2. Run `doip-client.exe --vehicle-ip 169.254.19.22:13400` (use the actual
+2. Run `doip-client.exe --vehicle-ip <vehicle-ip>:13400` (or set
+   `DOIP_VEHICLE_IP`; leave it unset to use UDP discovery; use the actual
    vehicle/DoIP address if it differs) and press `2`.
 3. Press `Enter` on the green popup to copy the `DT1-...` code and send it to the
    technician. The panel goes `[CONNECTING]` → `[WAITING]` → `[CONNECTED ✓]`
