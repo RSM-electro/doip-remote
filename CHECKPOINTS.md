@@ -100,12 +100,24 @@ Other private IPs are test examples only (`crates/doip-client/src/main.rs` tests
 
 ## Stage 7 — Structured close reason Car → Diag
 
-- **Status:** in_progress
+- **Status:** done
 - **Timestamp:** 2026-12-17T19:56:52+03:00
-- **What changes:** Add `close_reason_v1` capability, tunnel kind `0x03` carrying
-  `{"reason":"...","detail":"..."}` (`CloseReason`), advertised by both clients;
-  Car sends a close reason when vehicle target/dial fails if the peer supports
-  both caps; Diag logs the received reason on tunnel close; other kind-1/2
-  framing and relay transparency stay unchanged.
-- **Next action:** edit `doip-protocol/src/lib.rs`, client `net.rs`, docs; add
-  serde test; run workspace tests; commit Stage 7.
+- **Commit:** 26de468985311bbf1c52cce3e59f1d410b4bf4d2
+- **Summary:** Added `CAP_CLOSE_REASON` (`close_reason_v1`), tunnel kind `0x03`
+  with JSON `CloseReason`, advertised by both clients. Car sends
+  `vehicle_unreachable`/`vehicle_not_configured` + detail on target/dial failure
+  when the peer advertised both caps; Diag logs `reason`/`detail` on tunnel close;
+  kind-1/2 framing and relay transparency unchanged. Workspace tests pass (56
+  client + existing suites), clippy clean.
+
+## Stage 8 — Unit tests for diagnostics, discovery, selection and close reason
+
+- **Status:** in_progress
+- **Timestamp:** 2026-12-17T19:58:26+03:00
+- **What changes:** Add/confirm focused unit tests: error classification mapping,
+  `DOIP_CAR_BIND_IP` parsing, 40-byte Vehicle Announcement parsing with known
+  source IP, target-IP selection priority, close-reason JSON
+  serialization/deserialization and tunnel round-trip; add Car close-reason
+  mapping test; update AGENTS current status and final test counts.
+- **Next action:** add protocol close-reason tests and net mapping test; run full
+  workspace check/test/clippy/fmt; commit Stage 8; mark checkpoint done with hash.
