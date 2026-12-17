@@ -271,6 +271,7 @@ dependencies = [
  "image",
  "ratatui",
  "reqwest",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-util",

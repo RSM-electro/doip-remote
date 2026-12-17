@@ -19,6 +19,99 @@ use tokio::net::UdpSocket;
 /// UDP port used by DoIP vehicle discovery.
 pub(crate) const DOIP_UDP_PORT: u16 = 13400;
 
+/// Size of a complete DoIP Vehicle Announcement UDP datagram.
+///
+/// The 8-byte DoIP header is followed by a 32-byte announcement payload:
+/// VIN (17), logical address (2), EID (6), GID (6), further action (1).
+pub(crate) const VEHICLE_ANNOUNCEMENT_LEN: usize = 40;
+
+/// DoIP protocol version byte for the ISO 13400-2 2019+ header.
+const DOIP_PROTOCOL_VERSION: u8 = 0x02;
+
+/// Inverse protocol version byte.
+const DOIP_PROTOCOL_INVERSE: u8 = 0xFD;
+
+/// DoIP payload type for a Vehicle Announcement / Vehicle Identification Response.
+const DOIP_VEHICLE_ANNOUNCEMENT_TYPE: u16 = 0x0004;
+
+/// Payload length (after the 8-byte DoIP header) of a Vehicle Announcement.
+const DOIP_VEHICLE_ANNOUNCEMENT_PAYLOAD_LEN: u32 = 32;
+
+/// Parsed DoIP Vehicle Announcement identified by its UDP source address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VehicleAnnouncement {
+    /// Vehicle IPv4 address taken from the UDP packet source.
+    pub(crate) vehicle_ip: Ipv4Addr,
+    /// VIN field from the announcement payload.
+    pub(crate) vin: String,
+    /// Logical address of the DoIP entity.
+    pub(crate) logical_address: u16,
+    /// Entity ID (EID), which matches the vehicle interface MAC on the Zeekr.
+    pub(crate) mac: [u8; 6],
+}
+
+impl VehicleAnnouncement {
+    /// Formats the EID as an uppercase colon-separated MAC address.
+    pub(crate) fn mac_string(&self) -> String {
+        format_mac(&self.mac)
+    }
+}
+
+/// Formats six bytes as `AA:BB:CC:DD:EE:FF`.
+pub(crate) fn format_mac(bytes: &[u8; 6]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Parses a DoIP Vehicle Announcement and extracts the vehicle IPv4 from `source`.
+///
+/// Returns `None` for anything that is not a 40-byte IPv4 Vehicle Announcement
+/// (`0x02 0xFD`, payload type `0x0004`, payload length 32).
+pub(crate) fn parse_vehicle_announcement(
+    payload: &[u8],
+    source: SocketAddr,
+) -> Option<VehicleAnnouncement> {
+    let SocketAddr::V4(source) = source else {
+        return None;
+    };
+
+    if payload.len() != VEHICLE_ANNOUNCEMENT_LEN {
+        return None;
+    }
+
+    if payload[0] != DOIP_PROTOCOL_VERSION || payload[1] != DOIP_PROTOCOL_INVERSE {
+        return None;
+    }
+
+    let payload_type = u16::from_be_bytes([payload[2], payload[3]]);
+    if payload_type != DOIP_VEHICLE_ANNOUNCEMENT_TYPE {
+        return None;
+    }
+
+    let payload_len = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    if payload_len != DOIP_VEHICLE_ANNOUNCEMENT_PAYLOAD_LEN {
+        return None;
+    }
+
+    let vin = std::str::from_utf8(&payload[8..25])
+        .ok()?
+        .trim_end_matches(['\0', ' '])
+        .to_owned();
+    let logical_address = u16::from_be_bytes([payload[25], payload[26]]);
+    let mut mac = [0_u8; 6];
+    mac.copy_from_slice(&payload[27..33]);
+
+    Some(VehicleAnnouncement {
+        vehicle_ip: *source.ip(),
+        vin,
+        logical_address,
+        mac,
+    })
+}
+
 /// Address the vehicle broadcasts to.
 pub(crate) fn broadcast_target() -> SocketAddr {
     SocketAddr::from((Ipv4Addr::BROADCAST, DOIP_UDP_PORT))
@@ -26,10 +119,24 @@ pub(crate) fn broadcast_target() -> SocketAddr {
 
 /// Binds the capture socket used by the Car side.
 ///
-/// This claims UDP port 13400 and fails when another DoIP stack already owns
-/// it; callers should downgrade that to a warning and keep the TCP tunnel alive.
+/// The socket listens on `0.0.0.0:13400` with address reuse and `SO_BROADCAST`
+/// enabled, so it receives the vehicle's broadcasts and can also be reused for
+/// UDP discovery forwarding. Callers should downgrade a bind failure to a
+/// warning (or a clear target-configuration error during discovery) and keep the
+/// TCP tunnel alive.
 pub(crate) async fn bind_capture() -> io::Result<UdpSocket> {
-    UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, DOIP_UDP_PORT))).await
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    socket.set_reuse_address(true)?;
+    socket.set_broadcast(true)?;
+    socket.set_nonblocking(true)?;
+    let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, DOIP_UDP_PORT));
+    socket.bind(&address.into())?;
+    let std_socket: std::net::UdpSocket = socket.into();
+    UdpSocket::from_std(std_socket)
 }
 
 /// Binds a replay socket with `SO_BROADCAST` enabled.
@@ -83,6 +190,57 @@ mod tests {
     #[test]
     fn broadcast_target_is_the_doip_discovery_address() {
         assert_eq!(broadcast_target(), "255.255.255.255:13400".parse().unwrap());
+    }
+
+    fn sample_announcement() -> [u8; VEHICLE_ANNOUNCEMENT_LEN] {
+        let mut bytes = [0_u8; VEHICLE_ANNOUNCEMENT_LEN];
+        bytes[0] = 0x02;
+        bytes[1] = 0xFD;
+        bytes[2..4].copy_from_slice(&0x0004_u16.to_be_bytes());
+        bytes[4..8].copy_from_slice(&32_u32.to_be_bytes());
+        bytes[8..25].copy_from_slice(b"L6T795ND0TN246438");
+        bytes[25..27].copy_from_slice(&0x1001_u16.to_be_bytes());
+        bytes[27..33].copy_from_slice(&[0x5A, 0x45, 0x45, 0x00, 0x00, 0x02]);
+        bytes[33..39].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        bytes[39] = 0x00;
+        bytes
+    }
+
+    #[test]
+    fn parses_a_40_byte_vehicle_announcement_with_known_source_ip() {
+        let payload = sample_announcement();
+        let source: SocketAddr = "192.0.2.50:13400".parse().unwrap();
+
+        let announcement =
+            parse_vehicle_announcement(&payload, source).expect("valid announcement");
+
+        assert_eq!(announcement.vehicle_ip, Ipv4Addr::new(192, 0, 2, 50));
+        assert_eq!(announcement.mac_string(), "5A:45:45:00:00:02");
+        assert_eq!(announcement.vin, "L6T795ND0TN246438");
+        assert_eq!(announcement.logical_address, 0x1001);
+    }
+
+    #[test]
+    fn rejects_malformed_vehicle_announcements() {
+        let source: SocketAddr = "192.0.2.50:13400".parse().unwrap();
+        let payload = sample_announcement();
+
+        assert!(parse_vehicle_announcement(&payload[..payload.len() - 1], source).is_none());
+
+        let mut wrong_inverse = payload;
+        wrong_inverse[1] = 0x00;
+        assert!(parse_vehicle_announcement(&wrong_inverse, source).is_none());
+
+        let mut wrong_type = payload;
+        wrong_type[3] = 0x05;
+        assert!(parse_vehicle_announcement(&wrong_type, source).is_none());
+
+        let mut wrong_len = payload;
+        wrong_len[7] = 0x21;
+        assert!(parse_vehicle_announcement(&wrong_len, source).is_none());
+
+        let ipv6_source: SocketAddr = "[2001:db8::1]:13400".parse().unwrap();
+        assert!(parse_vehicle_announcement(&payload, ipv6_source).is_none());
     }
 
     #[tokio::test]

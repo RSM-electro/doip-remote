@@ -21,6 +21,7 @@ doip-core = { path = "../doip-core" }
 doip-protocol = { path = "../doip-protocol" }
 tokio = { version = "1.54", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+socket2 = "0.6"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 tracing-appender = "0.2"

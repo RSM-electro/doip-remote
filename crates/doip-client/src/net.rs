@@ -266,7 +266,51 @@ async fn car_session(
     }
 
     let framed = has_cap(&peer_caps, CAP_TUNNEL_FRAMES);
-    let target = select_vehicle_target(session.vehicle_ip.as_deref(), None)?;
+    let explicit = non_empty(session.vehicle_ip.as_deref());
+    let mut capture_socket = None;
+    let mut discovered_ip = None;
+
+    if explicit.is_none() && UDP_DISCOVERY_ENABLED {
+        let socket = match udp::bind_capture().await {
+            Ok(socket) => socket,
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "could not bind UDP 0.0.0.0:13400 for vehicle discovery: {error}. \
+                         Set DOIP_VEHICLE_IP=<vehicle-ip> (or pass --vehicle-ip <IP[:PORT]>) \
+                         to skip discovery."
+                    ),
+                ));
+            }
+        };
+        info!("[OK] Listening for UDP DoIP Vehicle Announcements on 0.0.0.0:13400 (discovery).");
+
+        let announcement = match timeout(
+            VEHICLE_CONNECT_TIMEOUT,
+            wait_for_vehicle_announcement(&socket, cancel),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "timed out after {} s waiting for a DoIP Vehicle Announcement on UDP 13400. \
+                         Set DOIP_VEHICLE_IP=<vehicle-ip> (or pass --vehicle-ip <IP[:PORT]>) \
+                         to skip discovery.",
+                        VEHICLE_CONNECT_TIMEOUT.as_secs()
+                    ),
+                ));
+            }
+        };
+
+        discovered_ip = Some(announcement.vehicle_ip.to_string());
+        capture_socket = Some(socket);
+    }
+
+    let target = select_vehicle_target(session.vehicle_ip.as_deref(), discovered_ip.as_deref())?;
     let vehicle = format_host_port(&target.host, session.doip_port);
 
     info!(
@@ -300,7 +344,7 @@ async fn car_session(
 
     if framed {
         info!("[OK] Framed tunnel established: vehicle {vehicle} <-> relay.");
-        car_framed(relay, vehicle_stream, cancel).await
+        car_framed(relay, vehicle_stream, capture_socket, cancel).await
     } else {
         info!("[OK] Tunnel established: vehicle {vehicle} <-> relay.");
         let mut relay = relay;
@@ -443,6 +487,7 @@ async fn bridge(
 async fn car_framed(
     relay: TcpStream,
     vehicle: TcpStream,
+    capture_socket: Option<UdpSocket>,
     cancel: &CancellationToken,
 ) -> io::Result<()> {
     let (relay_read, relay_write) = relay.into_split();
@@ -455,7 +500,11 @@ async fn car_framed(
     tasks.spawn(car_vehicle_reader(vehicle_read, frames_tx.clone()));
 
     if UDP_DISCOVERY_ENABLED {
-        tasks.spawn(car_udp_capture(frames_tx.clone(), cancel.clone()));
+        tasks.spawn(car_udp_capture(
+            capture_socket,
+            frames_tx.clone(),
+            cancel.clone(),
+        ));
     }
     drop(frames_tx);
 
@@ -525,26 +574,72 @@ async fn car_vehicle_reader(
     Ok(())
 }
 
+/// Waits for the first valid DoIP Vehicle Announcement on the discovery socket.
+async fn wait_for_vehicle_announcement(
+    socket: &UdpSocket,
+    cancel: &CancellationToken,
+) -> io::Result<udp::VehicleAnnouncement> {
+    let mut buffer = vec![0_u8; TUNNEL_CHUNK];
+
+    loop {
+        let (read, source) = tokio::select! {
+            () = cancel.cancelled() => return Err(cancelled_error()),
+            result = socket.recv_from(&mut buffer) => result?,
+        };
+
+        // Ignore our own replayed broadcast (ephemeral source port) if both
+        // roles happen to run on the same machine.
+        if !udp::is_vehicle_announcement(source) {
+            continue;
+        }
+
+        if let Some(announcement) = udp::parse_vehicle_announcement(&buffer[..read], source) {
+            info!(
+                vehicle_ip = %announcement.vehicle_ip,
+                mac = %announcement.mac_string(),
+                vin = %announcement.vin,
+                logical_address = %format!("0x{:04X}", announcement.logical_address),
+                "Discovered vehicle via DoIP Vehicle Announcement."
+            );
+            return Ok(announcement);
+        }
+
+        info!(
+            %source,
+            bytes = read,
+            "Ignoring a UDP packet from port 13400 that is not a DoIP Vehicle Announcement."
+        );
+    }
+}
+
 /// Car: receives vehicle UDP announcements and queues them for the relay.
+///
+/// Reuses the socket bound during target discovery when present; otherwise
+/// binds `0.0.0.0:13400` now.
 async fn car_udp_capture(
+    socket: Option<UdpSocket>,
     frames: mpsc::Sender<TunnelMessage>,
     cancel: CancellationToken,
 ) -> io::Result<()> {
-    let socket = match udp::bind_capture().await {
-        Ok(socket) => socket,
-        Err(error) => {
-            warn!(
-                %error,
-                "UDP discovery disabled: could not bind 0.0.0.0:13400; continuing with the TCP tunnel."
-            );
-            // Stay alive so this task cannot be mistaken for a closed tunnel.
-            cancel.cancelled().await;
-            return Ok(());
-        }
+    let socket = match socket {
+        Some(socket) => socket,
+        None => match udp::bind_capture().await {
+            Ok(socket) => socket,
+            Err(error) => {
+                warn!(
+                    %error,
+                    "UDP discovery disabled: could not bind 0.0.0.0:13400; continuing with the TCP tunnel."
+                );
+                // Stay alive so this task cannot be mistaken for a closed tunnel.
+                cancel.cancelled().await;
+                return Ok(());
+            }
+        },
     };
 
-    info!("[OK] Listening for UDP DoIP announcements on 0.0.0.0:13400.");
+    info!("[OK] Receiving vehicle UDP DoIP announcements on 0.0.0.0:13400 for forwarding.");
     let mut buffer = vec![0_u8; TUNNEL_CHUNK];
+    let mut last_vehicle_ip = None;
 
     loop {
         let (read, source) = tokio::select! {
@@ -558,7 +653,40 @@ async fn car_udp_capture(
             continue;
         }
 
-        info!(%source, bytes = read, "Captured vehicle UDP DoIP announcement.");
+        if let Some(announcement) = udp::parse_vehicle_announcement(&buffer[..read], source) {
+            let vehicle_ip = announcement.vehicle_ip;
+            if last_vehicle_ip != Some(vehicle_ip) {
+                if let Some(previous) = last_vehicle_ip {
+                    info!(
+                        previous = %previous,
+                        latest = %vehicle_ip,
+                        mac = %announcement.mac_string(),
+                        "Multiple vehicle announcements received; using the latest vehicle IP."
+                    );
+                } else {
+                    info!(
+                        vehicle_ip = %vehicle_ip,
+                        mac = %announcement.mac_string(),
+                        vin = %announcement.vin,
+                        "Discovered vehicle IP and MAC from UDP announcement."
+                    );
+                }
+                last_vehicle_ip = Some(vehicle_ip);
+            }
+            info!(
+                %source,
+                bytes = read,
+                vehicle_ip = %vehicle_ip,
+                "Captured vehicle UDP DoIP announcement."
+            );
+        } else {
+            info!(
+                %source,
+                bytes = read,
+                "Captured UDP packet from port 13400 (not a DoIP Vehicle Announcement)."
+            );
+        }
+
         let message = TunnelMessage::UdpBroadcast {
             payload: buffer[..read].to_vec(),
         };
