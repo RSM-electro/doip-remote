@@ -9,6 +9,8 @@ and record important architecture decisions as they are made.
 ## Current Status (обновляй этот блок каждый день)
 
 - **Date:** 2026-12-17
+- **Version:** workspace version is `0.2.0`; the TUI header reads
+  `env!("CARGO_PKG_VERSION")` (`v0.2.0`) and startup logs `DoIP Remote v0.2.0`.
 - **Phase:** The Car no longer has a hardcoded vehicle IP. Target selection is
   explicit `--vehicle-ip`/`DOIP_VEHICLE_IP` first, then 40-byte DoIP Vehicle
   Announcement discovery on UDP `13400` (latest announced source IPv4), then a

@@ -401,6 +401,7 @@ async fn main() -> ExitCode {
 }
 
 fn log_startup_status(app: &App, drivers_ok: bool, config: &ClientConfig) {
+    info!("DoIP Remote v{}", env!("CARGO_PKG_VERSION"));
     info!(
         "Logging started, file: {}",
         logging::log_file_path().display()
