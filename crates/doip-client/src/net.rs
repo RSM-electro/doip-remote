@@ -46,20 +46,23 @@ use crate::{app::ConnectionStatus, udp};
 /// Shutdown budget before remaining network tasks are aborted.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
-/// Time allowed to reach the relay.
-const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time allowed for the relay handshake connection (TCP connect to the relay).
+const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Time allowed to write the `Hello` control frame.
+/// Time allowed to write the `Hello` control frame during the relay handshake.
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long the client waits for the second peer.
+/// How long the client waits for the second peer after the relay handshake.
 ///
 /// The server expires pending sessions after 300 s; this is a slightly larger
 /// client-side bound so the server's `pending_timeout` error usually arrives
 /// first.
 const RELAY_PAIR_TIMEOUT: Duration = Duration::from_secs(330);
 
-/// Time allowed to dial the vehicle.
+/// Time allowed to wait for a Vehicle Announcement and dial the vehicle.
+///
+/// Kept separate from [`RELAY_HANDSHAKE_TIMEOUT`] so relay and vehicle phases
+/// have independent budgets and log which phase timed out.
 const VEHICLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Name sent to the relay for its logs.
@@ -172,11 +175,13 @@ async fn connect_relay(
     );
 
     let mut stream = timeout(
-        RELAY_CONNECT_TIMEOUT,
+        RELAY_HANDSHAKE_TIMEOUT,
         TcpStream::connect(session.server.as_str()),
     )
     .await
-    .map_err(|_| timeout_error("connecting to the relay", RELAY_CONNECT_TIMEOUT))??;
+    .map_err(|_| {
+        phase_timeout_error(TimeoutPhase::RelayHandshakeConnect, RELAY_HANDSHAKE_TIMEOUT)
+    })??;
 
     let _ = stream.set_nodelay(true);
 
@@ -191,7 +196,7 @@ async fn connect_relay(
 
     timeout(CONTROL_WRITE_TIMEOUT, write_message(&mut stream, &hello))
         .await
-        .map_err(|_| timeout_error("sending the handshake", CONTROL_WRITE_TIMEOUT))?
+        .map_err(|_| phase_timeout_error(TimeoutPhase::RelayHandshakeHello, CONTROL_WRITE_TIMEOUT))?
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
 
     loop {
@@ -200,7 +205,7 @@ async fn connect_relay(
             read_message::<ServerMessage, _>(&mut stream),
         )
         .await
-        .map_err(|_| timeout_error("waiting for the peer", RELAY_PAIR_TIMEOUT))?
+        .map_err(|_| phase_timeout_error(TimeoutPhase::RelayPairWait, RELAY_PAIR_TIMEOUT))?
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
 
         match message {
@@ -294,13 +299,13 @@ async fn car_session(
         {
             Ok(result) => result?,
             Err(_) => {
+                let error =
+                    phase_timeout_error(TimeoutPhase::VehicleDiscovery, VEHICLE_CONNECT_TIMEOUT);
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
-                        "timed out after {} s waiting for a DoIP Vehicle Announcement on UDP 13400. \
-                         Set DOIP_VEHICLE_IP=<vehicle-ip> (or pass --vehicle-ip <IP[:PORT]>) \
-                         to skip discovery.",
-                        VEHICLE_CONNECT_TIMEOUT.as_secs()
+                        "{error}. Set DOIP_VEHICLE_IP=<vehicle-ip> (or pass --vehicle-ip \
+                         <IP[:PORT]>) to skip discovery."
                     ),
                 ));
             }
@@ -1033,7 +1038,7 @@ async fn dial_vehicle(vehicle: &str, host: &str, port: u16) -> io::Result<TcpStr
             error.kind(),
             format!("could not connect to the vehicle at {vehicle}: {error}"),
         ),
-        Err(_) => timeout_error("connecting to the vehicle", VEHICLE_CONNECT_TIMEOUT),
+        Err(_) => phase_timeout_error(TimeoutPhase::VehicleConnect, VEHICLE_CONNECT_TIMEOUT),
     };
 
     let classification = classify_dial_error(&error);
@@ -1060,11 +1065,47 @@ async fn dial_vehicle(vehicle: &str, host: &str, port: u16) -> io::Result<TcpStr
     ))
 }
 
-fn timeout_error(action: &str, duration: Duration) -> io::Error {
+/// Network phase that can time out; logged verbatim so failures are unambiguous.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeoutPhase {
+    RelayHandshakeConnect,
+    RelayHandshakeHello,
+    RelayPairWait,
+    VehicleDiscovery,
+    VehicleConnect,
+}
+
+impl TimeoutPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::RelayHandshakeConnect => "relay handshake (TCP connect)",
+            Self::RelayHandshakeHello => "relay handshake (Hello write)",
+            Self::RelayPairWait => "relay pair wait (waiting for peer)",
+            Self::VehicleDiscovery => "vehicle discovery (UDP 13400)",
+            Self::VehicleConnect => "vehicle connect",
+        }
+    }
+}
+
+fn timeout_error(phase: TimeoutPhase, duration: Duration) -> io::Error {
     io::Error::new(
         io::ErrorKind::TimedOut,
-        format!("timed out {action} after {} s", duration.as_secs()),
+        format!(
+            "timed out during {} after {} s",
+            phase.as_str(),
+            duration.as_secs()
+        ),
     )
+}
+
+fn phase_timeout_error(phase: TimeoutPhase, duration: Duration) -> io::Error {
+    let error = timeout_error(phase, duration);
+    warn!(
+        phase = phase.as_str(),
+        timeout_secs = duration.as_secs(),
+        "{error}"
+    );
+    error
 }
 
 fn cancelled_error() -> io::Error {
@@ -1185,6 +1226,26 @@ mod tests {
         assert_eq!(
             classify_dial_failure(ErrorKind::ConnectionReset, Some(9999)),
             DialFailureClass::Other
+        );
+    }
+
+    #[test]
+    fn timeouts_are_split_and_name_the_timed_out_phase() {
+        assert_eq!(RELAY_HANDSHAKE_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(VEHICLE_CONNECT_TIMEOUT, Duration::from_secs(10));
+
+        let relay = timeout_error(TimeoutPhase::RelayHandshakeConnect, RELAY_HANDSHAKE_TIMEOUT);
+        let vehicle = timeout_error(TimeoutPhase::VehicleConnect, VEHICLE_CONNECT_TIMEOUT);
+
+        assert_eq!(relay.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(vehicle.kind(), io::ErrorKind::TimedOut);
+        assert!(relay.to_string().contains("relay handshake"));
+        assert!(relay.to_string().contains("10 s"));
+        assert!(vehicle.to_string().contains("vehicle connect"));
+        assert_ne!(relay.to_string(), vehicle.to_string());
+        assert_ne!(
+            TimeoutPhase::RelayHandshakeConnect.as_str(),
+            TimeoutPhase::VehicleConnect.as_str()
         );
     }
 
