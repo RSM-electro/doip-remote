@@ -57,12 +57,22 @@ Other private IPs are test examples only (`crates/doip-client/src/main.rs` tests
 
 ## Stage 3 — Vehicle Announcement discovery on UDP 13400
 
-- **Status:** in_progress
+- **Status:** done
 - **Timestamp:** 2026-12-17T19:51:53+03:00
-- **What changes:** Bind UDP `0.0.0.0:13400` with reuse/broadcast; parse 40-byte
-  DoIP Vehicle Announcements (`0x02 0xFD`, type `0x0004`) and extract source IPv4,
-  VIN, logical address and EID/MAC; wait for an announcement when no explicit
-  target is configured, log IP+MAC, use latest source; reuse the bound socket for
-  existing UDP forwarding. Add socket2 dependency (already in lockfile).
-- **Next action:** edit `udp.rs`, `net.rs`, `Cargo.toml`; run client tests;
-  commit Stage 3.
+- **Commit:** d35517e8c6048be7c58379b1f7f8d7bdeb3cbd02
+- **Summary:** Added socket2-backed capture bind (`0.0.0.0:13400`, reuse,
+  `SO_BROADCAST`), 40-byte Vehicle Announcement parser (source IPv4, VIN,
+  logical address, EID/MAC), announcement wait when no explicit target, latest-IP
+  logging, and socket reuse for UDP forwarding. Client tests 53 pass, workspace
+  tests 109 pass, clippy clean.
+
+## Stage 4 — Car dial diagnostics
+
+- **Status:** in_progress
+- **Timestamp:** 2026-12-17T19:53:15+03:00
+- **What changes:** Log `ErrorKind`, raw/`last_os_error()` and local source IP on
+  vehicle dial (success logs `local_addr()`; failure probes route source IP);
+  classify failures as connect timeout / connection refused / network or host
+  unreachable / other and log classification explicitly. Add classification unit
+  tests.
+- **Next action:** edit `net.rs`; run client tests/clippy; commit Stage 4.
