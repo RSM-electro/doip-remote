@@ -68,11 +68,21 @@ Other private IPs are test examples only (`crates/doip-client/src/main.rs` tests
 
 ## Stage 4 — Car dial diagnostics
 
-- **Status:** in_progress
+- **Status:** done
 - **Timestamp:** 2026-12-17T19:53:15+03:00
-- **What changes:** Log `ErrorKind`, raw/`last_os_error()` and local source IP on
-  vehicle dial (success logs `local_addr()`; failure probes route source IP);
-  classify failures as connect timeout / connection refused / network or host
-  unreachable / other and log classification explicitly. Add classification unit
-  tests.
-- **Next action:** edit `net.rs`; run client tests/clippy; commit Stage 4.
+- **Commit:** b2f88c2bc429b70a48c5f543ebfdf4cb2661fcf5
+- **Summary:** Added `DialFailureClass` mapping from `ErrorKind` and raw OS
+  codes; vehicle dial logs `ErrorKind`, raw OS code, `last_os_error()`,
+  local source IP (probe on failure, `local_addr()` on success) and
+  classification; dial errors include the classification. Client tests 54 pass,
+  clippy clean.
+
+## Stage 5 — Split vehicle connect vs relay handshake timeouts
+
+- **Status:** in_progress
+- **Timestamp:** 2026-12-17T19:54:16+03:00
+- **What changes:** Rename relay connect timeout to `RELAY_HANDSHAKE_TIMEOUT`
+  (10 s), keep `VEHICLE_CONNECT_TIMEOUT` (10 s) separate, add `TimeoutPhase`
+  labels and explicit timeout logs identifying relay handshake vs vehicle
+  discovery/connect vs pair wait. Add timeout-phase test.
+- **Next action:** edit `net.rs`; run client tests; commit Stage 5.
