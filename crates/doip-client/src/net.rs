@@ -1378,6 +1378,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn car_close_reason_maps_configuration_and_unreachable_errors() {
+        let missing_config = car_close_reason(&io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no vehicle IP",
+        ));
+        assert_eq!(missing_config.reason, "vehicle_not_configured");
+        assert!(missing_config.detail.contains("no vehicle IP"));
+
+        let unreachable = car_close_reason(&io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out during vehicle connect after 10 s",
+        ));
+        assert_eq!(unreachable.reason, "vehicle_unreachable");
+        assert!(unreachable.detail.contains("vehicle connect"));
+    }
+
+    #[tokio::test]
+    async fn car_failure_sends_a_structured_close_reason_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let ClientMessage::Hello(hello) = read_message::<ClientMessage, _>(&mut socket)
+                .await
+                .expect("read hello");
+            write_message(
+                &mut socket,
+                &ServerMessage::Paired {
+                    session: hello.session,
+                    peer_caps: vec![CAP_TUNNEL_FRAMES.to_owned(), CAP_CLOSE_REASON.to_owned()],
+                },
+            )
+            .await
+            .expect("write paired");
+            read_tunnel_message(&mut socket).await.expect("read frame")
+        });
+
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let car = session(address, "close-reason", "token", Role::Car);
+        run_car(car, false, None, cancel, events).await;
+
+        let message = peer
+            .await
+            .expect("peer task")
+            .expect("close reason frame must be sent");
+        match message {
+            TunnelMessage::CloseReason { close } => {
+                assert_eq!(close.reason, "vehicle_not_configured");
+                assert!(close.detail.contains("DOIP_VEHICLE_IP"));
+            }
+            other => panic!("expected close reason, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn shutdown_stops_an_idle_service_promptly() {
         let cancel = CancellationToken::new();

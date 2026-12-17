@@ -789,4 +789,76 @@ mod tests {
         message.caps = vec![CAP_TUNNEL_FRAMES.to_owned()];
         assert!(message.validate().is_ok());
     }
+
+    #[test]
+    fn close_reason_serializes_to_compact_json() {
+        let close = CloseReason::new("vehicle_unreachable", "dial timed out");
+
+        let json = serde_json::to_string(&close).unwrap();
+
+        assert_eq!(
+            json,
+            r#"{"reason":"vehicle_unreachable","detail":"dial timed out"}"#
+        );
+    }
+
+    #[test]
+    fn close_reason_deserializes_from_json() {
+        let json = br#"{"reason":"vehicle_unreachable","detail":"connection refused"}"#;
+
+        let close: CloseReason = serde_json::from_slice(json).unwrap();
+
+        assert_eq!(close.reason, "vehicle_unreachable");
+        assert_eq!(close.detail, "connection refused");
+    }
+
+    #[tokio::test]
+    async fn close_reason_tunnel_frame_roundtrips_as_kind_0x03() {
+        let (mut sender, mut receiver) = duplex(4096);
+        let message = TunnelMessage::CloseReason {
+            close: CloseReason::new("vehicle_unreachable", "connection refused"),
+        };
+
+        write_tunnel_message(&mut sender, &message).await.unwrap();
+        let decoded = read_tunnel_message(&mut receiver).await.unwrap();
+
+        assert_eq!(message.kind(), TUNNEL_KIND_CLOSE_REASON);
+        assert_eq!(decoded, Some(message));
+    }
+
+    #[tokio::test]
+    async fn close_reason_frame_has_json_payload() {
+        let (mut sender, mut receiver) = duplex(4096);
+        write_tunnel_message(
+            &mut sender,
+            &TunnelMessage::CloseReason {
+                close: CloseReason::new("vehicle_unreachable", "dial timed out"),
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut header = [0_u8; 5];
+        receiver.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[0], TUNNEL_KIND_CLOSE_REASON);
+        let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        let mut body = vec![0_u8; length];
+        receiver.read_exact(&mut body).await.unwrap();
+
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            r#"{"reason":"vehicle_unreachable","detail":"dial timed out"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn tunnel_rejects_invalid_close_reason_json() {
+        let (mut sender, mut receiver) = duplex(64);
+        sender.write_all(&[TUNNEL_KIND_CLOSE_REASON]).await.unwrap();
+        sender.write_all(&2_u32.to_be_bytes()).await.unwrap();
+        sender.write_all(b"{}").await.unwrap();
+
+        let error = read_tunnel_message(&mut receiver).await.unwrap_err();
+        assert!(matches!(error, TunnelError::Json(_)));
+    }
 }

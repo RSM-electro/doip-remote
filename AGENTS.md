@@ -8,12 +8,24 @@ and record important architecture decisions as they are made.
 
 ## Current Status (обновляй этот блок каждый день)
 
-- **Date:** 2026-11-30
-- **Phase:** UDP vehicle-announcement forwarding is implemented behind an
-  optional tunnel-framing capability, so ZDS can discover the remote Zeekr while
-  the existing TCP bridge keeps working. The Windows Firewall rule for inbound
-  UDP `13400` is created/removed with the driver lifecycle. TLS/encryption is
-  still the next backend milestone.
+- **Date:** 2026-12-17
+- **Phase:** The Car no longer has a hardcoded vehicle IP. Target selection is
+  explicit `--vehicle-ip`/`DOIP_VEHICLE_IP` first, then 40-byte DoIP Vehicle
+  Announcement discovery on UDP `13400` (latest announced source IPv4), then a
+  clear configuration error. Car dial failures log OS error details, local source
+  IP and failure classification; relay handshake and vehicle connect timeouts are
+  separate (10 s each) and name the timed-out phase; `DOIP_CAR_BIND_IP` optionally
+  pins the outgoing vehicle socket; structured `close_reason_v1` frames propagate
+  Car failure reasons to Diag. TLS/encryption is still the next backend milestone.
+- **Done (2026-12-17):** vehicle discovery and dial diagnostics task, 8 stages
+  with per-stage commits logged in `CHECKPOINTS.md`. Removed `169.254.19.22`
+  from runtime source/help/docs; added UDP `13400` Vehicle Announcement parser
+  (source IPv4, VIN, logical address, EID/MAC), dial diagnostics and
+  classification, split handshake/vehicle timeouts with phase logs,
+  `DOIP_CAR_BIND_IP`, and `CloseReason` (`0x03`, `close_reason_v1`) propagation
+  Car→Diag. `cargo test --workspace`: 119 tests pass (58 client, 17 core, 24
+  protocol, 1 + 4 server unit, 14 relay, 1 doctest); clippy (`-D warnings`) and
+  fmt are clean.
 - **Done:** Stage 6/6 — `--mock` mode and final verification. The client is now a
   ratatui dashboard with a menu, dot-aligned status panel, scrolling log console,
   background driver installation, UAC gate and a cleanup modal. `inquire` is gone.
@@ -373,9 +385,9 @@ Implemented in `crates/doip-protocol`; shared by `doip-client` and
   when the Diag also advertised `close_reason_v1`, and the Diag logs the reason
   instead of a bare EOF. Kind-1/kind-2 framing and relay transparency are
   unchanged.
-- Tests: 19 unit tests in `doip-protocol` cover handshake round-trips, JSON
+- Tests: 24 unit tests in `doip-protocol` cover handshake round-trips, JSON
   shape, role serialization, validation, legacy compatibility, tunnel framing,
-  clean EOF, unknown/oversized/empty frames.
+  clean EOF, unknown/oversized/empty frames, and close-reason JSON round-trips.
 - Server rules (`crates/doip-server`): one Car + one Diag per session, matching
   token, duplicate role/token rejected, 10 s handshake timeout, 300 s pending
   TTL, 1024 pending sessions by default, 1 s control-write timeout.
@@ -802,6 +814,14 @@ cargo clippy -p doip-client --all-targets --target x86_64-pc-windows-msvc -- -D 
   `29fa650c9e928311ebb061f79d4f09f2fb1d669680f573ac71d178e2b64b0778`) includes
   the firewall lifecycle. The rule was not runtime-tested on Windows from this
   host (no Windows/Wine); it requires the elevated build.
+- Vehicle discovery and dial diagnostics (2026-12-17): `cargo test --workspace`
+  — 119 tests pass (58 client, 17 core, 24 protocol, 1 + 4 server unit, 14
+  relay, 1 doctest); `cargo check --workspace --all-targets`,
+  `cargo clippy --workspace --all-targets -- -D warnings` and
+  `cargo fmt --all --check` are clean. Stage commits: `7697854` (audit),
+  `7dd85d2` (target selection), `d35517e` (UDP discovery), `b2f88c2` (dial
+  diagnostics), `6fdc713` (timeout split), `6386ff8` (`DOIP_CAR_BIND_IP`),
+  `26de468` (close reason), plus the Stage 8 test commit.
 
 ## Environment notes
 
