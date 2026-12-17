@@ -5,11 +5,12 @@ Resume protocol: read this file top-to-bottom, find the last entry. If its statu
 
 ## Stage 1 — Locate wrong/hardcoded IPs + plan
 
-- **Status:** in_progress
+- **Status:** done
 - **Timestamp:** 2026-12-17T19:48:38+03:00
-- **What changes:** Audit only (`169.254.19.22` and other hardcoded vehicle/link-local
-  IPs across Rust sources, configs, docs, tests, TUI strings); record findings and
-  the stage→checkpoint plan in this file. No source edits in this stage.
+- **Commit:** 76978541029e170451b47d14afde66243c33a2f6
+- **Summary:** Audited all `169.254.19.22` and vehicle/link-local literals; wrote
+  findings and the 8-stage plan. `cargo check --workspace` and
+  `cargo test --workspace` pass (105 tests). No source edits.
 
 ### Audit findings (pre-edit)
 
@@ -42,4 +43,13 @@ Other private IPs are test examples only (`crates/doip-client/src/main.rs` tests
 | 7 | Close reason | Structured close reason propagated Car→Diag over framed tunnel control frame; Diag logs reason |
 | 8 | Test coverage | Error classification, bind-IP parsing, announcement parsing, target priority, close-reason serde |
 
-- **Next action:** record Stage 1 as done and commit the audit/plan; then start Stage 2.
+## Stage 2 — Remove hardcoded target IP and implement selection priority
+
+- **Status:** in_progress
+- **Timestamp:** 2026-12-17T19:50:24+03:00
+- **What changes:** Remove `DEFAULT_VEHICLE_IP` (`169.254.19.22`) from runtime source,
+  help and docs. Explicit CLI/`DOIP_VEHICLE_IP` overrides; otherwise use discovery
+  when available (wired in Stage 3); otherwise fail with a clear error telling how
+  to set `DOIP_VEHICLE_IP`. Add target-selection helper and tests; update docs.
+- **Next action:** edit `main.rs`, `net.rs`, README/AGENTS; run client tests and
+  workspace tests; commit Stage 2 code.
