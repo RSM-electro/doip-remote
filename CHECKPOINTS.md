@@ -79,10 +79,22 @@ Other private IPs are test examples only (`crates/doip-client/src/main.rs` tests
 
 ## Stage 5 — Split vehicle connect vs relay handshake timeouts
 
-- **Status:** in_progress
+- **Status:** done
 - **Timestamp:** 2026-12-17T19:54:16+03:00
-- **What changes:** Rename relay connect timeout to `RELAY_HANDSHAKE_TIMEOUT`
-  (10 s), keep `VEHICLE_CONNECT_TIMEOUT` (10 s) separate, add `TimeoutPhase`
-  labels and explicit timeout logs identifying relay handshake vs vehicle
-  discovery/connect vs pair wait. Add timeout-phase test.
-- **Next action:** edit `net.rs`; run client tests; commit Stage 5.
+- **Commit:** 6fdc71304925f5edbd1cb743725729aefe3c06b6
+- **Summary:** Renamed relay connect budget to `RELAY_HANDSHAKE_TIMEOUT` (10 s),
+  kept `VEHICLE_CONNECT_TIMEOUT` (10 s) separate, added `TimeoutPhase` with
+  explicit `phase=` warning logs; timeout errors name the phase (relay handshake
+  connect/Hello, pair wait, vehicle discovery/connect). Client tests 55 pass,
+  clippy clean.
+
+## Stage 6 — Optional `DOIP_CAR_BIND_IP` local bind
+
+- **Status:** in_progress
+- **Timestamp:** 2026-12-17T19:55:20+03:00
+- **What changes:** Parse `DOIP_CAR_BIND_IP` as IPv4 (warn/ignore invalid); pass
+  bind IP from config to Car session; when set bind a `TcpSocket` before
+  connecting and log the bound address; when unset keep `TcpStream::connect`
+  behavior. Add parsing unit test and docs.
+- **Next action:** edit `main.rs`, `net.rs`, README/AGENTS; run tests; commit
+  Stage 6.
